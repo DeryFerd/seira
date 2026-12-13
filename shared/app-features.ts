@@ -276,6 +276,12 @@ export const APP_FEATURES: readonly AppFeature[] = [
     releaseNotes: ["textSize"],
   },
   {
+    id: "bot-dock",
+    name: "Pinned bots on the right",
+    place: "Settings → Appearance, the Pinned bots on the right switch (needs a wide window)",
+    does: "Off by default. Shows your pinned bots as avatars down the right edge of the window, with a mark for work or unread. A click opens the chat. It only shows them: pin and unpin in the sidebar. Kept on this device.",
+  },
+  {
     id: "ai-engines",
     name: "AI engines",
     place: "Settings → AI",
