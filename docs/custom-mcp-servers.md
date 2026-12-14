@@ -315,6 +315,22 @@ server's row in Settings says who it is off for, and it is tried again on its
 own every half hour (one that started is checked again every six hours). The
 checks are kept in `<data>/mcp-health.json`.
 
+### Antigravity and unavailable URL servers
+
+A custom URL server can refuse a connection or take too long to
+connect or send its first tool list. Seira then makes that server's tools
+unavailable. Other servers keep their tool permissions. Chat shows
+which servers were unavailable.
+
+If Antigravity rejects session setup and identifies the failed URL server,
+Seira retries setup without that server. Seira sends your message only
+after setup succeeds. An error during tool discovery cannot cause Seira
+to send the message again.
+
+The change applies to this turn only. Seira tries the full selection on
+your next message. Check the connection in **Apps → MCP servers** if the
+problem continues. Seira does not retry a tool call this way.
+
 ### Paths in a command server
 
 A command server does not start in its own folder. A bot's AI starts it from

@@ -27,7 +27,7 @@ import {
   classifyQuiet, describeQuiet, formatQuietLimit, quietNoticeText, lastSeenPhrase, LIMIT_WORDS, LogTail, promptIdleTimeoutMs, quietKey, quietNoticeMs, quietTickMs, quietVerdict, sampleProcessTree,
   type LogSignal, type ProcessSample, type QuietState,
 } from "./quiet-status.ts";
-import { acpMissingSession } from "./rpc-error.ts";
+import { acpSessionSetup, mcpStartupNotice } from "./session-setup.ts";
 import { permissionOptions } from "./permission-options.ts";
 import { readSessionReport } from "./session-reports.ts";
 import { acpTurnSteering, advertisedCommands, type AcpSteerSupport } from "./steer.ts";
@@ -396,6 +396,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const session = sessions.get(threadId);
         if (!session || session.closing) return;
         session.closing = true;
+        session.mcpReports?.close();
         stopIdleClose(`${instanceId}\0${threadId}`, session.idleTimer);
         appendNative(threadId, { dir: "out", source: SOURCE, msg: { close: why } });
         sessions.delete(threadId);
@@ -552,6 +553,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const current = session.current;
         if (!current || current.state.settled) return;
         current.state.settled = true;
+        const notice = mcpStartupNotice(session, current.turn);
+        if (notice && !current.state.stopped) emit({ ...base(threadId, current.turnId), type: "runtime.notice", message: notice });
         current.acknowledge();
         current.stopQuietWatch?.();
         if (current.interruptTimer) clearTimeout(current.interruptTimer);
@@ -911,6 +914,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           busy: () => Boolean(session.current?.asks.size || session.current?.runningTools.size),
           error: (e) => {
             session.dead = true;
+            session.mcpReports?.close();
             const current = session.current;
             if (!current || current.state.cancelling) return;
             emit({ ...base(threadId, current.turnId), type: "runtime.error", ...describeSpawnFailure(e, launch.command, cwd) });
@@ -918,6 +922,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           },
           exit: function exit(code, signal, found?: string | null) {
             session.dead = true;
+            session.mcpReports?.close();
             // An engine with a Node.js minimum waits for the version read at launch, to say when that is too old.
             if (nodeVersion && found === undefined) return void nodeVersion.then((version) => exit(code, signal, version ?? null));
             const current = session.current;
@@ -1051,15 +1056,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           sessions.set(threadId, session);
         }
       // `session` rebinds when the establishment retry respawns the child: never capture its connection.
-        const request = (
-          method: string,
-          params: unknown,
-          timeoutMs?: number,
-          receive?: (result: any) => void,
-          idleMs?: number,
-          idleMessage?: string | (() => string),
-        ): Promise<any> =>
-          signIn.refused(session.host) ?? session.acp.request(method, params, timeoutMs, receive, idleMs, idleMessage);
+        const request: AcpSession["acp"]["request"] = (...args) =>
+          signIn.refused(session.host) ?? session.acp.request(...args);
 
         const state: AcpTurn["state"] = { settled: false, promptSent: false, text: "", textMessageId: null, producedItem: false, repliedText: false, startupActivity: false, stopped: false, usagePeak: null, usageLast: null, usageCompacted: false, cancelling: false };
         let acknowledge = () => {};
@@ -1131,6 +1129,11 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         session.current = current;
 
         (async () => {
+          const setup = acpSessionSetup({
+            request, support, custom: turn.integrations?.custom, key: sessionKey, getSession: () => session,
+            canRetry: () => !state.stopped && !state.settled && !state.startupActivity && !state.producedItem
+              && !state.promptSent && !session.closing && !asks.size && !current.runningTools.size,
+          });
           let pendingSplitReceipt: { key: string; receipt: PromptSplitReceipt; previous: PromptSplitReceipt | null } | null = null;
           try {
             const handshake = async (): Promise<boolean> => {
@@ -1203,7 +1206,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               let loaded = false;
               if (cursor) {
                 try {
-                  await request(
+                  await setup.open(
                     support.resumeMethod === "resume" ? "session/resume" : "session/load",
                     { sessionId: cursor, cwd, mcpServers: support.mcpServersFromLaunch ? [] : mcpServers, ...selectionParams, ...support.sessionSetupParams?.(init) },
                     LOAD_SESSION_TIMEOUT,
@@ -1211,22 +1214,17 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                       if (result) {
                         loaded = true;
                         session.sessionId = cursor;
-                        session.sessionKey = sessionKey;
+                        session.sessionKey = setup.sessionKey;
                         receiveModelVariants(result, true);
                       }
                     },
                   );
                 } catch (error) {
-                  const classification = support.classifyError?.(error);
-                  // OpenCode sends invalidParams with only the rejected sessionId. Cursor puts the id in the
-                  // message: Invalid params: Session "<id>" not found (session/load). Other invalidParams must not
-                  // erase history.
-                  const missingSession = acpMissingSession(error, cursor);
-                  if (classification === "invalid_credentials" || classification === "inactive_subscription"
-                      || ((error as any)?.code === -32602 && !missingSession)) throw error;
+                  if (!setup.canRebuild(error, cursor)) throw error;
                 }
               }
               if (loaded) break;
+              if (setup.failed.length) throw new Error("The session could not resume after an MCP server failed.");
               if (cursor && liveSessionId === cursor) {
                 session.current = null;
                 closeSession(threadId, "reestablish");
@@ -1248,9 +1246,9 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 promptTurn = { ...turn, text: recovery.text };
                 rebuiltFromReplay = recovery.replayed;
               }
-              await request("session/new", { cwd, mcpServers: support.mcpServersFromLaunch ? [] : mcpServers, ...selectionParams, ...support.sessionSetupParams?.(init) }, NEW_SESSION_TIMEOUT, (result) => {
+              await setup.open("session/new", { cwd, mcpServers: support.mcpServersFromLaunch ? [] : mcpServers, ...selectionParams, ...support.sessionSetupParams?.(init) }, NEW_SESSION_TIMEOUT, (result) => {
                 session.sessionId = typeof result?.sessionId === "string" ? result.sessionId : null;
-                session.sessionKey = sessionKey;
+                session.sessionKey = setup.sessionKey;
                 receiveModelVariants(result, true);
               });
               break;
@@ -1268,6 +1266,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 sessionId,
                 model: selectedModel ?? init?._meta?.modelState?.currentModelId ?? cliTurn.model ?? null,
                 ...(rebuiltFromReplay ? { rebuilt: true } : {}),
+                ...setup.started(session),
               });
             };
 
