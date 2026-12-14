@@ -7,6 +7,7 @@ import { DATA_DIR, EVENTS_DIR } from "./config.ts";
 import type { ModelSelection } from "./contracts.ts";
 import { createDeleteLeftovers, engineSessionFolders } from "./host/delete-leftovers.ts";
 import { threadsReferencing } from "./message-db.ts";
+import { createBook } from "./skill-workshop/book.ts";
 import { Store } from "./store.ts";
 import { createThreadTrash, trashedRequestRefusal } from "./thread-trash.ts";
 
@@ -31,6 +32,35 @@ function wireLeftovers(store: Store, over: Partial<Parameters<typeof createDelet
 
 describe("a removal that a restart stops", () => {
   beforeEach(() => rmSync(DATA_DIR, { recursive: true, force: true }));
+
+  it("retries skill cleanup after a failed write and a restart", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const task = store.createTask(bot.id, "Private")!;
+    const { threadId } = task;
+    const books = createBook(join(DATA_DIR, "skill-workshop", "proposals"));
+    const revision = { name: "private-notes", sha256: "a".repeat(64) };
+    const book = books.read(bot.id);
+    book.origins.push({ ...revision, threadId, requestId: "receipt", audience: "private" });
+    book.calls.push({ ...revision, threadId, id: "call", rated: false });
+    books.save(bot.id, book);
+    const fail = vi.fn(() => { throw new Error("read-only disk"); });
+    wireLeftovers(store, { dropThreadSkills: fail, warn: vi.fn() });
+    store.trashTasks(bot.id, [threadId]);
+    expect(fail).not.toHaveBeenCalled();
+    expect(store.purgeTrashedThread({ kind: "bot", id: bot.id }, threadId)).toBe(false);
+    expect(fail).toHaveBeenCalledExactlyOnceWith(threadId);
+    expect(store.trashedTaskByThread(bot.id, threadId)?.purgingAt).toBeDefined();
+    expect(books.read(bot.id)).toEqual(book);
+
+    const fresh = new Store(selection);
+    const clean = vi.fn((id: string) => books.dropThread(bot.id, id));
+    wireLeftovers(fresh, { dropThreadSkills: clean });
+    expect(createThreadTrash({ store: fresh }).sweep()).toBe(1);
+    expect(clean).toHaveBeenCalledExactlyOnceWith(threadId);
+    expect(books.read(bot.id)).toEqual({ ...book, calls: [], origins: [revision] });
+    expect(fresh.trashedTaskByThread(bot.id, threadId)).toBeUndefined();
+  });
 
   it("still removes the uploads of a bot thread when a new process finishes it", () => {
     const store = new Store(selection);

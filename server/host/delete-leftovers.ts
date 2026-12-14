@@ -51,6 +51,7 @@ export interface DeleteLeftoversDeps {
     readonly groups?: ReadonlyArray<{ tasks?: ReadonlyArray<{ threadId: string; purgeUploads?: readonly string[]; purgeSessions?: readonly string[] }> }>;
     /** Every message of the thread, a trashed one included. */
     storedMessages(threadId: string): readonly unknown[];
+    trashedThreadIds(): ReadonlySet<string>;
     onChange(listener: (change: Change) => void): unknown;
     /** Set here: the store calls it before it tries to delete these conversations. */
     threadsGoing: (threadIds: readonly string[]) => void;
@@ -66,6 +67,7 @@ export interface DeleteLeftoversDeps {
   keptAttachments(): ReadonlySet<string> | null;
   /** False when the file is still on disk; a throw means the same. */
   deleteAttachment(name: string): boolean | void;
+  dropThreadSkills?(threadId: string): void;
   engineFolders(): EngineSessionFolders;
   layers: MemoryLayerRecords;
   /** Runs `flush` once the delete under way has finished, so one pass covers every conversation it removed. */
@@ -359,13 +361,17 @@ export function createDeleteLeftovers(deps: DeleteLeftoversDeps) {
     attempt(what, () => { complete = step(); });
     return complete;
   };
+  const removeSkills = (threadId: string) => attempt(`skill records of ${threadId}`, () => deps.dropThreadSkills?.(threadId));
   deps.store.removeThreadLeftovers = (threadId, saved) => [
+    removeSkills(threadId),
     finished(`uploads of ${threadId}`, () => removeUploads(new Set(saved.uploads))),
     finished(`engine sessions of ${threadId}`, () => removeSessions(new Set(saved.sessions), threadId)),
     removeBoxUploads(threadId),
   ].every(Boolean);
   deps.store.onChange((change) => {
-    if (change.type === "thread.deleted" && change.threadId && ID.test(change.threadId)) {
+    if (change.type === "thread.deleted" && change.threadId) {
+      if (!deps.store.trashedThreadIds().has(change.threadId)) removeSkills(change.threadId);
+      if (!ID.test(change.threadId)) return;
       gone.set(change.threadId, noted.get(change.threadId) ?? { attachments: new Set(), sessions: new Set() });
       noted.delete(change.threadId);
       schedule();

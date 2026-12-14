@@ -52,9 +52,11 @@ describe("deleting through the store", () => {
   beforeEach(() => rmSync(DATA_DIR, { recursive: true, force: true }));
 
   it("removes a deleted conversation's upload, engine session and box uploads, and keeps the files it made", () => {
-    const { store, bot, task, files, leftovers } = fixture();
+    const dropThreadSkills = vi.fn();
+    const { store, bot, task, files, leftovers } = fixture({ dropThreadSkills });
     const made = put(join(DATA_DIR, "task-workspaces", bot.id, task.threadId, "result.txt"));
     expect(store.deleteTask(bot.id, task.threadId)).not.toBeNull();
+    expect(dropThreadSkills).toHaveBeenCalledExactlyOnceWith(task.threadId);
     leftovers.flush();
     expect(Object.values(files).filter(existsSync)).toEqual([]);
     expect(existsSync(made)).toBe(true);
@@ -127,19 +129,25 @@ describe("deleting through the store", () => {
     const SHARED = "00000003-0000-4000-8000-000000000000.png";
 
     it("removes that thread's uploads with its bot, and keeps one a live thread still shows", () => {
-      const { store, bot, task, files, leftovers } = fixture();
+      const dropThreadSkills = vi.fn();
+      const { store, bot, task, files, leftovers } = fixture({ dropThreadSkills });
       const shared = put(join(DATA_DIR, "attachments", SHARED));
       store.appendMessage(task.threadId, { role: "user", kind: "text", text: `![image](/api/attachments/${SHARED})` });
       const other = store.createBot({ name: "Ledger" });
       store.appendMessage(other.threadId, { role: "user", kind: "text", text: `![image](/api/attachments/${SHARED})` });
       store.trashTasks(bot.id, [task.threadId]);
+      expect(store.threadTrashed(task.threadId)).toBe(true);
+      expect(dropThreadSkills).not.toHaveBeenCalled();
       expect(store.deleteBot(bot.id)).toBe(true);
+      expect(store.threadTrashed(task.threadId)).toBe(false);
+      expect(dropThreadSkills).toHaveBeenCalledWith(task.threadId);
       leftovers.flush();
       expect([existsSync(files.upload), existsSync(shared)]).toEqual([false, true]);
     });
 
     it("removes that thread's uploads with its room, and keeps one a live thread still shows", () => {
-      const { store, bot, leftovers } = fixture();
+      const dropThreadSkills = vi.fn();
+      const { store, bot, leftovers } = fixture({ dropThreadSkills });
       const other = store.createBot({ name: "Ledger" });
       const room = store.createGroup("Launch team", [bot.id, other.id], false);
       const binned = store.createGroupTask(room.id, "Binned", false)!;
@@ -149,7 +157,11 @@ describe("deleting through the store", () => {
       store.appendMessage(binned.threadId, { role: "user", kind: "text", text: `![a](/api/attachments/${only}) ![b](/api/attachments/${SHARED})` });
       store.appendMessage(other.threadId, { role: "user", kind: "text", text: `![image](/api/attachments/${SHARED})` });
       store.trashGroupTasks(room.id, [binned.threadId]);
+      expect(store.threadTrashed(binned.threadId)).toBe(true);
+      expect(dropThreadSkills).not.toHaveBeenCalled();
       expect(store.deleteGroup(room.id)).toBe(true);
+      expect(store.threadTrashed(binned.threadId)).toBe(false);
+      expect(dropThreadSkills).toHaveBeenCalledWith(binned.threadId);
       leftovers.flush();
       expect([existsSync(mine), existsSync(shared)]).toEqual([false, true]);
     });
