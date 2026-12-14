@@ -1,7 +1,7 @@
 import { directMessageSent, roomMessageSent } from "@/lib/product-events";
 import { TeamAudienceLabel } from "./TeamSideSwitch";
 import { useComposerDictation } from "@/lib/use-composer-dictation";
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { X } from "lucide-react";
 import { ComposerMicButton, ComposerStopButton } from "./ComposerBarButtons";
 import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select"; import { useStoreRef } from "@/state/store-ref"; import { sameDrawnBots } from "@/lib/drawn-bots";
@@ -113,6 +113,7 @@ interface ComposerDraftSnapshot extends ComposerSendSnapshot {
 
 export function Composer({
   bot: profile,
+  modelPicker,
   group,
   members,
   onEditLast,
@@ -123,6 +124,7 @@ export function Composer({
   locked: setupLocked = false,
 }: {
   bot?: Bot;
+  modelPicker?: ReactNode;
   group?: Group;
   members?: Bot[];
   onEditLast?: () => void;
@@ -723,6 +725,7 @@ export function Composer({
       {advanced && !group?.dm && threadId && <WhiteboardButton threadId={threadId} />}
       {/* Simple mode shows a mode's chip only while it is on, so a choice made in the + menu or the bot panel stays in view. */}
       {goal && (advanced || goal.on) && <GoalToggle {...goal} compact={simpleDock} />}
+      {modelPicker}
       {advanced && approvalChoice && <ApprovalModeSelector {...approvalChoice} chip />}
       {simpleDock && approvalChoice && profile && bot && approvalModeFor(bot) !== approvalModeFor(profile) && <ApprovalChip choice={approvalChoice} />}
       {modeBot && !remoteClient && advanced && (
