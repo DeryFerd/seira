@@ -981,7 +981,7 @@ describe.skipIf(!posix)("deploy/update.sh in the installer's folder, after an up
     const again = box.run([], { env });
     expect(again.status, again.stdout + again.stderr).toBe(0);
     expect(again.said).toEqual([BUTTON, ...AGAIN]);
-    expect(readFileSync(status, "utf8")).toBe(`layout=installer\ndir=${box.deploy}\nheld=no\nrelease=yes\nops=yes\nprobe=yes\n`);
+    expect(readFileSync(status, "utf8")).toBe(`layout=installer\ndir=${box.deploy}\nheld=no\nrelease=yes\nops=yes\nprobe=yes\ncleanup=yes\n`);
     expect(box.due()).toBeNull();
     expect(box.copies()).toEqual([copy]);
     expect(box.lastRecord()).toBe(last);
@@ -1303,6 +1303,35 @@ exec /usr/bin/curl "$@"
     expect(box.due()).toBeNull();
   });
 
+  it("saves a confirmed recovery point after an interruption before the wait phase", () => {
+    const box = installer({ button: true, root: true, state: { signalOn: { match: "/api/health\"", signal: "SIGKILL" } } });
+    expect(box.run().signal).toBe("SIGKILL");
+    const journal = join(box.deploy, ".update", "journal");
+    const record = readFileSync(journal, "utf8");
+    expect(record).toContain("phase=wait\n");
+    writeFileSync(journal, record.replace("phase=wait\n", "phase=swap\n"));
+    const next = box.run();
+    expect(next.status, next.stdout + next.stderr).toBe(0);
+    expect(box.lastRecord()).toBe(record);
+    expect(box.button()).toEqual(box.files);
+  });
+
+  it("does not install scripts from an unresponsive version when the owner says keep", () => {
+    const box = installer({ button: true, root: true, state: {
+      images: [OLD, { ...NEW, behaviour: "silent" }],
+      signalOn: { match: "/api/health\"", signal: "SIGKILL" },
+    } });
+    expect(box.run().signal).toBe("SIGKILL");
+    const kept = box.run([], { input: "keep\n", env: { SEIRA_UPDATE_WAIT_S: "2" } });
+    expect(kept.status, kept.stdout + kept.stderr).toBe(0);
+    expect(kept.stdout).toContain("Left as it is.");
+    expect(box.journal()).toBe(false);
+    expect(box.lastRecord()).toContain("backup=" + box.copies()[0] + "\n");
+    expect(box.installs()).toEqual([]);
+    expect(box.due()).toBeNull();
+    expect(box.own("update-runner.sh")).toBe(readFileSync(RUNNER, "utf8"));
+  });
+
   it("keeps the button's settings and its trust in the folder's owner when it sets the button up from a shell without them", () => {
     const box = installer({ runner: readFileSync(RUNNER, "utf8"), button: true, root: true });
     chmodSync(box.deploy, 0o755);
@@ -1428,6 +1457,27 @@ exec /usr/bin/curl "$@"
         expect(box.journal()).toBe(false);
       }
     }
+  });
+
+  it("keeps the journal and defers the script refresh if the last record cannot replace its target", () => {
+    const box = installer({ button: true, root: true });
+    const blocker = join(box.root, "bin", "mv");
+    writeFileSync(blocker, '#!/bin/sh\ncase "$*" in */.update/last) exit 1 ;; esac\nexec /bin/mv "$@"\n');
+    chmodSync(blocker, 0o755);
+    const done = box.run();
+    expect(done.status, done.stdout + done.stderr).toBe(0);
+    expect(box.journal()).toBe(true);
+    expect(box.lastRecord()).toBeNull();
+    expect(box.due()).toBe(`${NEW.version}\n`);
+    expect(box.installs()).toEqual([]);
+    expect(box.state().containers.seira.image).toBe(NEW.id);
+    rmSync(blocker);
+    const retry = box.run();
+    expect(retry.status, retry.stdout + retry.stderr).toBe(0);
+    expect(box.journal()).toBe(false);
+    expect(box.lastRecord()).toContain(`backup=${box.copies()[0]}\n`);
+    expect(box.button()).toEqual(box.files);
+    expect(box.due()).toBeNull();
   });
 
   it("keeps a refresh left due when the record of a later update cannot replace it, so a rollback leaves it for the next run", () => {

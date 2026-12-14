@@ -249,11 +249,11 @@ fetch() {
 
 # The journal: one `key=value` per line, written whole and renamed into place.
 J_phase="" J_target="" J_target_id="" J_version="" J_previous="" J_previous_id="" J_previous_version=""
-J_data="" J_backup="" J_engine="" J_caddy="" J_running="" J_started="" J_project=""
-JOURNAL_KEYS="phase target target_id version previous previous_id previous_version data backup engine caddy running started project"
+J_data="" J_backup="" J_nonce="" J_engine="" J_caddy="" J_running="" J_started="" J_project=""
+JOURNAL_KEYS="phase target target_id version previous previous_id previous_version data backup nonce engine caddy running started project"
 write_record() {
   local file=$1 key
-  for key in $JOURNAL_KEYS; do eval "printf '%s=%s\n' \"$key\" \"\$J_$key\""; done >"$file.tmp" && mv "$file.tmp" "$file"
+  for key in $JOURNAL_KEYS; do eval "printf '%s=%s\n' \"$key\" \"\$J_$key\"" || return 1; done >"$file.tmp" && mv "$file.tmp" "$file"
 }
 read_record() {
   local file=$1 key value
@@ -355,7 +355,16 @@ new_backup_name() {
 make_backup_volume() { # name image
   local by=()
   [ "$BY_RUNNER" = 1 ] && by=(--label "$RUNNER_COPY")
+  [ -n "$J_nonce" ] && by+=(--label "com.seira.copy=$J_nonce")
   docker volume create --label "$BACKUP_ROLE" --label "com.seira.project=$J_project" --label "com.seira.data=$J_data" --label "com.seira.image=$2" ${by[@]+"${by[@]}"} "$1" >/dev/null
+}
+# Docker reuses a volume with the same name and driver. Only this update can discard its unfinished copy.
+owns_new_volume() {
+  if [ -z "$J_nonce" ]; then [ "$STORE" = Podman ]; return; fi
+  [[ $J_nonce =~ ^[0-9a-f]{32}$ ]] && [ "$(docker volume inspect -f '{{index .Labels "com.seira.copy"}}' "$J_backup" 2>/dev/null)" = "$J_nonce" ]
+}
+discard_unfinished_copy() {
+  [ -n "$J_backup" ] && owns_new_volume && docker volume rm -f "$J_backup" >/dev/null 2>&1
 }
 copy_aside() { # data backup image: copy, then check the copy against the data, file by file
   docker run --rm --network none --user 0:0 --label com.seira.role=update-helper -v "$1:/from:ro" -v "$2:/to" --entrypoint cp "$3" -a /from/. /to/ || return 1
@@ -366,18 +375,22 @@ copy_aside() { # data backup image: copy, then check the copy against the data, 
 # asked would otherwise leave only the damaged copy.
 list_copies() { # [runner] → the copies of this install's data, newest name first, under the current and the earlier labels
   local current=() earlier=()
-  [ "${1:-}" = runner ] && current=(--filter "label=$RUNNER_COPY") earlier=(--filter "label=$LEGACY_RUNNER_COPY")
+  [ "${1:-}" = runner ] && current=(--filter "label=$RUNNER_COPY" --filter "label=com.seira.project=$J_project") earlier=(--filter "label=$LEGACY_RUNNER_COPY" --filter "label=${LEGACY_RUNNER_COPY%by=*}project=$J_project")
   {
     docker volume ls -q --filter "label=$BACKUP_ROLE" --filter "label=com.seira.data=$J_data" ${current[@]+"${current[@]}"}
     docker volume ls -q --filter "label=$LEGACY_BACKUP_ROLE" --filter "label=com.mausbot.data=$J_data" ${earlier[@]+"${earlier[@]}"}
   } 2>/dev/null | LC_ALL=C sort -ru
 }
 drop_older_copies() {
-  local volume keep=1
+  local volume previous="" copies
   if [ "$BY_RUNNER" = 1 ]; then
-    for volume in $(list_copies runner); do
+    copies=$(list_copies runner) || return 0
+    if [ -f "$LAST" ]; then previous=$(sed -n 's/^backup=//p' "$LAST"); fi
+    if [ -z "$previous" ] || ! grep -Fxq -- "$previous" <<<"$copies"; then previous=""; fi
+    for volume in $copies; do
       [ "$volume" = "$J_backup" ] && continue
-      if [ "$keep" -gt 0 ]; then keep=$((keep - 1)); else docker volume rm -f "$volume" >>"$LOG" 2>&1; fi
+      if [ -z "$previous" ]; then previous=$volume; fi
+      [ "$volume" = "$previous" ] || docker volume rm -f "$volume" >>"$LOG" 2>&1
     done
     return 0
   fi
@@ -399,16 +412,126 @@ find /to -mindepth 1 -maxdepth 1 ! -name .seira-restore ! -name .seira-replaced 
 find "$stage" -mindepth 1 -maxdepth 1 -exec mv {} /to/ \; || exit 1
 rmdir "$stage" && rm -rf "$old"'
 }
-room_for_copy() { # data backup image → 0 when there is room where the copy goes, or when it cannot be measured
+space_report() {
+  if [ "$BY_RUNNER" = 1 ] && [ -n "${SEIRA_UPDATE_REPORT:-}" ]; then
+    printf '%s\n' "$@" >>"$SEIRA_UPDATE_REPORT"
+  fi
+}
+
+measure_space() {
   local sizes used free
-  # The copy lands in a Docker volume, under Docker's own folder, which for a bind-mounted data folder is another disk.
-  sizes=$(helper "$3" "$1:/from:ro" "$2:/to" -- 'du -sk /from | cut -f1; df -Pk /to | tail -n 1 | tr -s " " | cut -d" " -f4' 2>/dev/null) || return 0
-  used=$(printf '%s\n' "$sizes" | sed -n 1p)
-  free=$(printf '%s\n' "$sizes" | sed -n 2p)
-  case "$used$free" in '' | *[!0-9]*) return 0 ;; esac
+  sizes=$(helper "$J_previous_id" "$J_data:/from:ro" "$J_backup:/to" -- 'du -sk /from && df -Pk /to' 2>/dev/null) || return 1
+  used=$(printf '%s\n' "$sizes" | awk 'NR == 1 {print $1}')
+  free=$(printf '%s\n' "$sizes" | awk 'NR == 3 {print $4}')
+  [[ $used =~ ^[1-9][0-9]{0,14}$ && $free =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 1
+  DATA_KB=$used
+  FREE_KB=$free
   NEEDED_MB=$(((used + used / 10) / 1024 + 1024))
   FREE_MB=$((free / 1024))
-  [ "$FREE_MB" -ge "$NEEDED_MB" ]
+}
+
+# Rollback stages a full copy next to the data, which can be on a different disk.
+rollback_fits() {
+  local info free source dest
+  info=$(helper "$J_previous_id" "$J_data:/from:ro" "$J_backup:/to:ro" -- 'df -Pk /from && stat -c %d /from /to' 2>/dev/null) || return 1
+  free=$(printf '%s\n' "$info" | awk 'NR == 2 {print $4}')
+  source=$(printf '%s\n' "$info" | sed -n 3p)
+  dest=$(printf '%s\n' "$info" | sed -n 4p)
+  [[ $free =~ ^(0|[1-9][0-9]{0,14})$ && $source =~ ^[0-9]+$ && $dest =~ ^[0-9]+$ ]] || return 1
+  if [ "$source" = "$dest" ]; then
+    [ $((FREE_KB + $1)) -ge $((2 * DATA_KB)) ]
+  else
+    [ "$free" -ge "$DATA_KB" ]
+  fi
+}
+
+local_copy_info() {
+  local info labels
+  info=$(docker volume inspect -f '{{.Driver}}|{{if .Options}}1{{else}}0{{end}}|{{.CreatedAt}}|{{index .Labels "com.seira.image"}}|{{index .Labels "com.seira.copy"}}|{{index .Labels "com.seira.role"}}|{{index .Labels "com.seira.by"}}|{{index .Labels "com.seira.project"}}|{{index .Labels "com.seira.data"}}' "$1" 2>/dev/null) || return 1
+  labels="|update-backup|runner|$J_project|$J_data"
+  [[ $info == *"$labels" ]] || return 1
+  info=${info%"$labels"}
+  [[ $info =~ ^local\|0\|[0-9TZ:.+-]+\|sha256:[0-9a-f]{64}\|([0-9a-f]{32})?$ ]] || return 1
+  printf '%s' "$info"
+}
+
+# SECURITY: the caller can repeat an offer but cannot supply a volume name. The two copies must belong to
+# this installation, with the newest one recorded as the recovery point for the running image.
+select_older_copy() {
+  local op=$1 name names previous nonce older latest mounts info created latest_created size source dest digest
+  [ -n "$op" ] && [ -n "$J_project" ] && [ -f "$LAST" ] && [ ! -L "$LAST" ] || return 1
+  [ "$(sed -n 's/^data=//p' "$LAST")" = "$J_data" ] && [ "$(sed -n 's/^project=//p' "$LAST")" = "$J_project" ] || return 1
+  [ "$(sed -n 's/^target_id=//p' "$LAST")" = "$J_previous_id" ] && [ "$(sed -n 's/^phase=//p' "$LAST")" = wait ] || return 1
+  previous=$(sed -n 's/^backup=//p' "$LAST")
+  names=$(docker volume ls -q --filter "label=$BACKUP_ROLE" --filter "label=$RUNNER_COPY" \
+    --filter "label=com.seira.project=$J_project" --filter "label=com.seira.data=$J_data" |
+    awk -v new="$J_backup" '$0 != new' | LC_ALL=C sort -r) || return 1
+  [ "$(printf '%s\n' "$names" | wc -l)" -eq 2 ] && [ "${names%%$'\n'*}" = "$previous" ] || return 1
+  CANDIDATE=${names#*$'\n'}
+  for name in "$previous" "$CANDIDATE"; do
+    [[ $name == "${J_project}_data-before-update-"* && ${name#"${J_project}_data-before-update-"} =~ ^[0-9]{8}T[0-9]{6}Z(-[0-9]+)?$ ]] || return 1
+    [ "$name" != "$J_data" ] && [ "$name" != "$J_backup" ] || return 1
+  done
+  latest=$(local_copy_info "$previous") && older=$(local_copy_info "$CANDIDATE") || return 1
+  nonce=$(sed -n 's/^nonce=//p' "$LAST") || return 1
+  [ "${latest##*|}" = "$nonce" ] || return 1
+  latest_created=$(date -u -d "$(printf '%s' "$latest" | cut -d'|' -f3)" +%s) || return 1
+  created=$(date -u -d "$(printf '%s' "$older" | cut -d'|' -f3)" +%s) || return 1
+  [ "$created" -gt 0 ] && [ "$created" -lt "$latest_created" ] || return 1
+  mounts=$(docker ps -aq --filter "volume=$CANDIDATE") && [ -z "$mounts" ] || return 1
+  info=$(helper "$J_previous_id" "$CANDIDATE:/from:ro" "$J_backup:/to:ro" -- 'du -sk /from && stat -c %d /from /to' 2>/dev/null) || return 1
+  size=$(printf '%s\n' "$info" | awk 'NR == 1 {print $1}')
+  source=$(printf '%s\n' "$info" | sed -n 2p)
+  dest=$(printf '%s\n' "$info" | sed -n 3p)
+  [[ $size =~ ^[1-9][0-9]{0,14}$ && $source =~ ^[0-9]+$ && $source = "$dest" ]] || return 1
+  [ $((FREE_KB + size)) -ge $((NEEDED_MB * 1024)) ] && rollback_fits "$size" || return 1
+  digest=$(printf '%s\0' "$op" "$J_project" "$J_data" "$J_previous_id" "$J_target_id" "$previous" "$latest" "$CANDIDATE" "$older" "$size" | sha256sum) || return 1
+  OFFER=${digest:0:32}
+  CREATED=$created
+  SIZE_MB=$(((size + 1023) / 1024))
+  [ "$(local_copy_info "$previous")" = "$latest" ] && [ "$(local_copy_info "$CANDIDATE")" = "$older" ] && owns_new_volume
+}
+
+storage_failure() {
+  space_report "storage=$1"
+  abandon
+  refuse "$2"
+}
+
+check_copy_space() {
+  local token=${SEIRA_UPDATE_CLEANUP:-} outcome="Nothing was changed."
+  if ! measure_space; then
+    [ "$BY_RUNNER" = 1 ] || return 0
+    storage_failure measure "Cannot measure space for a backup. Check Docker and the data folder."
+  fi
+  if [ "$FREE_MB" -ge "$NEEDED_MB" ]; then
+    if [ "$BY_RUNNER" = 1 ] && [ -n "$token" ]; then
+      storage_failure changed "The update has enough space now. Try again without early removal."
+    fi
+    return 0
+  fi
+  if [ "$BY_RUNNER" = 1 ] && [ -n "$token" ]; then
+    if ! select_older_copy "${SEIRA_UPDATE_PREVIOUS_OP:-}" || [ "$OFFER" != "$token" ] ||
+       [ "$(date +%s)" -ge "${SEIRA_UPDATE_EXPIRES:-0}" ]; then
+      storage_failure changed "The backup or the available space changed. Check for updates again."
+    fi
+    docker volume rm -- "$CANDIDATE" >>"$LOG" 2>&1 || storage_failure remove "Docker could not remove the older backup. See $LOG."
+    outcome="The older backup is gone. The server still runs the previous version."
+    space_report removed=yes
+    say "Removed the older automatic backup $CANDIDATE."
+    measure_space || storage_failure measure "Cannot measure space after removal. Check Docker and the data folder."
+    if [ "$FREE_MB" -ge "$NEEDED_MB" ]; then
+      rollback_fits 0 || storage_failure changed "The server needs more space for rollback."
+      return 0
+    fi
+  elif [ "$BY_RUNNER" = 1 ] && select_older_copy "${SEIRA_UPDATE_OP:-}"; then
+    space_report "created=$CREATED" "size=$SIZE_MB" "offer=$OFFER"
+  fi
+  space_report "needed=$NEEDED_MB" "free=$FREE_MB"
+  abandon
+  say "There is not enough free disk for a copy of the data: it needs about $NEEDED_MB MB and $FREE_MB MB are free. Free some space, then run this again. $outcome"
+  if [ "$BY_RUNNER" = 1 ]; then exit 6; fi
+  exit 4
 }
 
 # After a rollback .env is exactly as it was, unless it named a tag that moves: the installer's `stable`, `latest`, or no
@@ -709,15 +832,20 @@ doctor_repaired() {
   compose up -d --no-build --force-recreate >>"$LOG" 2>&1
 }
 
-# The journal stays until both records are saved, so the next run keeps this update again and the way back stays open.
+save_recovery_point() {
+  if [ "$1" = healthy ]; then
+    grep -qx 'phase=wait' "$JOURNAL" || phase wait || return 1
+    due_scripts || { rm -f "$REFRESH.tmp"; return 1; }
+  fi
+  [ ! -d "$LAST" ] && mv -f "$JOURNAL" "$LAST"
+}
+
 finish() {
-  if ! due_scripts || ! { cp "$JOURNAL" "$LAST.tmp" && mv "$LAST.tmp" "$LAST"; }; then
-    rm -f "$REFRESH.tmp" "$LAST.tmp"
+  if ! save_recovery_point healthy; then
     say "$(new_name) runs and is healthy, but $STATE could not be written, so the update is not marked as done. Is the disk full?"
     say "The next ./update.sh marks it as done. Until then, ./update.sh --rollback can still put back the data from the $STORE volume $J_backup."
     return 1
   fi
-  rm -f "$JOURNAL"
   say "Updated from $(old_name) to $(new_name)."
   if old_repository_layout; then
     say "Note: this docker-compose.yml runs Caddy in the server's network, so HTTPS goes down whenever the server restarts without Caddy (a crash, docker compose restart). git pull brings the current one, then: docker compose up -d"
@@ -902,8 +1030,7 @@ earlier_update() {
     rollback:yes) roll_back "Going back, as asked." 0 ;;
     update:yes) roll_back "Going back, as asked." 1 ;;
     update:keep)
-      cp "$JOURNAL" "$LAST.tmp" && mv "$LAST.tmp" "$LAST"
-      rm -f "$JOURNAL"
+      save_recovery_point keep || refuse "Cannot save the recovery point. Check $JOURNAL."
       say "Left as it is. The copy from before that update stays in the $STORE volume $J_backup; ./update.sh --rollback puts it back."
       ;;
     *) refuse "Nothing was changed. The unfinished update stays recorded in $JOURNAL, and the next ./update.sh asks again." ;;
@@ -917,12 +1044,12 @@ recover() {
   case "$J_phase" in
     pull)
       # Only this update's own, new copy is removed; the copy from the update before is never touched here.
-      [ -n "$J_backup" ] && docker volume rm -f "$J_backup" >/dev/null 2>&1
+      discard_unfinished_copy
       rm -f "$JOURNAL"
       [ -n "$how" ] && say "Stopped before anything was changed."
       ;;
     backup)
-      docker volume rm -f "$J_backup" >/dev/null 2>&1
+      discard_unfinished_copy
       [ "$J_running" = yes ] && compose up -d --no-build >>"$LOG" 2>&1
       rm -f "$JOURNAL"
       say "The update stopped while it copied the data aside. Nothing was changed, and the server was started again."
@@ -1125,14 +1252,19 @@ if [ -z "$J_previous" ] && [ "$REPLACE_BUILD" != yes ]; then
 fi
 
 J_backup=$(new_backup_name)
+J_nonce=""
+if [ "$STORE" = Docker ]; then
+  J_nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
+  [[ $J_nonce =~ ^[0-9a-f]{32}$ ]] || refuse "Cannot identify a new backup volume."
+fi
 # Gives up before anything was changed: this update's journal and its own, new copy go; nothing else does.
 BACKUP_MADE=no
 abandon() {
-  [ "$BACKUP_MADE" = yes ] && docker volume rm -f "$J_backup" >/dev/null 2>&1
+  [ "$BACKUP_MADE" = yes ] && discard_unfinished_copy
   rm -f "$JOURNAL"
 }
 THIS_RUN=yes
-phase pull
+phase pull || storage_failure journal "Cannot save the update journal. Check free space and permissions."
 [ "$CHANNEL" = newest ] && say "No version has been made stable yet, so this takes the newest release, $J_version."
 say "Downloading $(new_name)…"
 if ! docker pull -q "$J_target" >>"$LOG" 2>&1 && [ -z "$(image_id "$J_target")" ]; then
@@ -1161,13 +1293,11 @@ if [ -z "$UNIT" ] && ! SEIRA_IMAGE="$J_target" docker compose config 2>/dev/null
   abandon
   refuse "The Compose file in $DIR does not take its image from SEIRA_IMAGE. Get the current one (git pull, or run the installer again), then run this again. Nothing was changed."
 fi
-BACKUP_MADE=yes
-if ! make_backup_volume "$J_backup" "$J_previous_id" || ! room_for_copy "$J_data" "$J_backup" "$J_previous_id"; then
-  abandon
-  say "There is not enough free disk for a copy of the data: it needs about ${NEEDED_MB:-?} MB and ${FREE_MB:-?} MB are free. Free some space, then run this again. Nothing was changed."
-  if [ "$BY_RUNNER" = 1 ]; then exit 6; fi
-  exit 4
+if ! make_backup_volume "$J_backup" "$J_previous_id" || ! owns_new_volume; then
+  storage_failure create "Cannot create a new backup volume. Check Docker on this server."
 fi
+BACKUP_MADE=yes
+check_copy_space
 
 J_engine=unknown
 J_caddy=stopped
@@ -1177,7 +1307,7 @@ if [ "$J_running" = yes ]; then
 fi
 
 J_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-phase backup
+phase backup || storage_failure journal "Cannot save the update journal. Check free space and permissions."
 say "Stopping the server and copying its data aside…"
 copied=no
 if stop_server; then
@@ -1187,7 +1317,7 @@ else
   why="The server could not be stopped (see $LOG), so its data was not copied."
 fi
 if [ "$copied" != yes ]; then
-  docker volume rm -f "$J_backup" >/dev/null 2>&1
+  discard_unfinished_copy
   [ "$J_running" = yes ] && compose up -d --no-build >>"$LOG" 2>&1
   rm -f "$JOURNAL"
   refuse "$why Nothing was changed, and the server was started again."
@@ -1195,11 +1325,13 @@ fi
 keep_env
 docker tag "$J_previous_id" "$KEEP_TAG" >/dev/null 2>&1
 
-phase swap
-# The new copy is checked, and from here on an interruption puts it back: the copy from the update before may go now,
-# and with it the way back to that one.
-rm -f "$LAST"
+if ! phase swap; then
+  space_report storage=journal
+  [ "$J_running" = yes ] && compose up -d --no-build >>"$LOG" 2>&1
+  refuse "Cannot save the update journal. The previous recovery point is still available."
+fi
 drop_older_copies
+rm -f "$LAST"
 say "Starting $(new_name)…"
 if old_installer_layout; then
   if move_installer_layout; then say "Caddy moves to its own container, so HTTPS stays up whenever the server restarts on its own."
