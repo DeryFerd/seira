@@ -51,6 +51,12 @@ export const APP_FEATURES: readonly AppFeature[] = [
     releaseNotes: ["installOwnServer", "serverRename", "serverSetupGuide", "serverSelfUpdate", "serverUpdateUnstuck"],
   },
   {
+    id: "thread-trash",
+    name: "Trash",
+    place: "Settings → Data → Trash, or Trash in the + menu of the sidebar; Undo shows for 8 seconds after a delete",
+    does: "A deleted thread stays in the Trash for 30 days. Restore brings it back with its messages and files. Delete now removes it for good. Only people can empty it; bots cannot see it.",
+  },
+  {
     id: "create-server-at-hetzner",
     name: "On a new server Seira makes for me at Hetzner",
     place: "The + button at the end of the places list, then Connect to a server, then Install on my server, then On a new server Seira makes for me at Hetzner (desktop app only)",
