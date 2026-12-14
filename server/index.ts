@@ -4797,7 +4797,7 @@ function memberFrame(client: StreamView, seq: number, payload: Record<string, un
   const order = clientFrame === null ? null : botOrders?.streamFrame(client, payload); if (order) { payload = order; clientFrame = `id: ${STREAM_ID}:${seq}\ndata: ${JSON.stringify({ ...order, seq })}\n\n`; }
   const visible = visibleTo(client.viewer);
   if (clientFrame === null || (client.viewer.kind === "all" && !visible.filtersThreads)) return clientFrame;
-  if (visible.everything) {
+  if (visible.everything && payload.kind !== "workflow.run" && payload.kind !== "routine.run" && payload.kind !== "webhook.attempt") {
     noteSeen(payload, client.seen);
     return clientFrame;
   }
@@ -5625,7 +5625,7 @@ const automationReports = createAutomationReports({ store, routines: () => routi
   notify: (kind, bot, threadId, detail) => notify(buildNotification(kind, bot, threadId, detail, { avatarUrl: bot.avatarUrl }), { routine: true }) });
 const proactive = createProactive({ store, cfg, composio, registry, dataDir: DATA_DIR, ideas: (botId) => memoryUpkeep.ideas(botId), rhythm: briefing.rhythm, review: () => briefing.deck.count() > 0, ...firstHourHooks.proactive, team: Boolean(HOSTED_WORKSPACE || CLOUD_TEAM), frozen: moveFreeze.frozen, routines: () => routines, mainThread: botMainThread, threadBusy, notify, helpers: { decider, extractor }, cloud: Boolean(CLOUD_HOME || HOSTED_WORKSPACE || CLOUD_TEAM),
   engineName: (instanceId) => engineName(instanceId), hostTimeZone: () => (CLOUD_HOME ? undefined : hostTimeZone()), decide: (row) => appendDecision(DATA_DIR, row), stale: shouldIgnoreProviderEvent, release: (threadId) => watchdog.setWaitingOnHuman(threadId, false),
-  owned: (routine) => { (cloudRoutineAuthors ?? phones.routineAuthors)?.record(routine.id, routine); if (CLOUD_OWNER_KEY) cloudRoutineAuthors?.wrote(routine.id, CLOUD_OWNER_KEY); }, needsYou: () => needsYouNow({ bots: store.bots, groups: store.groups, routines, parked: coordinator.active(), engines: registry.instances().map((instance) => ({ instanceId: instance.instanceId, snapshot: registry.lastSnapshot(instance.instanceId) })) }, { admin: true, thread: () => true, routine: () => true }) }); briefing.start();
+  owned: (routine) => { (cloudRoutineAuthors ?? phones.routineAuthors)?.record(routine.id, routine); if (CLOUD_OWNER_KEY) cloudRoutineAuthors?.wrote(routine.id, CLOUD_OWNER_KEY); }, needsYou: () => needsYouNow({ bots: store.bots, groups: store.groups, routines, parked: coordinator.active(), engines: registry.instances().map((instance) => ({ instanceId: instance.instanceId, snapshot: registry.lastSnapshot(instance.instanceId) })) }, { admin: true, thread: () => true, routine: () => true, run: () => true }) }); briefing.start();
 let calendarCalls: CalendarCallManager | null = null;
 const localVmOwnerBusy = (botId: string) => store.bot(botId)?.busy === true;
 const localVmLeases = new LocalVmLeasePool(30 * 60_000);
@@ -8960,6 +8960,9 @@ const validateModelProposal = (selection: ModelSelection, current?: BotRecord): 
   return null;
 };
 const ownThreads = createOwnThreads({ store, registry, node: (id) => coordinator.node(id), current: turnSelection, proposalRefusal: validateModelProposal, givesWay: modelGivesWay, modelName }); const burst = createBurstHost({ dataDir: DATA_DIR, cloudHome: Boolean(CLOUD_HOME), tier: () => cloudPlanTier.tier(), maxParallel: () => cfg.burst?.maxParallel, hasRoom: () => engineMemory.laneHasRoom(), store, language: (threadId) => threadLanguage(threadId), startTurn: (botId, text, opts) => startTurn(botId, text, opts), stop: (botId, threadId, cause) => { void interruptDirectThread(botId, threadId, cause).catch(() => {}); }, threadBusy, opened: (threadId, parent) => threadStarters.set(threadId, openerFrom(parent)), origin: (run) => withPerson({ kind: "user", request: quoteInNote(run.task, 400) }, threadPersonKey(run.threadId)), approval: (bot, selection) => ownThreads.approvalFor(bot, selection), defaultModel: (bot, threadId) => burstDefaultModel({ own: store.taskByThread(bot.id, threadId)?.modelSelection ?? bot.modelSelection, catalog: (id) => registry.get(id)?.models, refused: (id) => quickFallback.refused(id), usable: (selection) => ownThreads.refusal(selection, bot) === null }), modelName, route: (notification) => teamMessages.route(notification, { routine: true }), announce: (notification) => { broadcast({ kind: "notify", notification: logNotification(notification) }); } }); workflows = createWorkflowHost({ dataDir: DATA_DIR, store, routines: () => routines, routineHooks: () => routineHooks, botState: unattendedDispatchState, startTurn, shuttingDown: () => companyShutdown, routinesUnreadable: () => routines?.schedulerState().unreadable ?? false, reports: automationReports, starts: () => workflowStarts, emit: broadcast,
+  boardTodo: (run, stepId, title) => { const id = run.threadId;
+    const allowed = id && directChatOf(run.botId, id) && !memberTurns.driven(id) && (!CLOUD_HOME || cloudOwnerPerson(workflows?.creator(run.workflowId ?? ""))) && turnReaders.pass(id, (visible) => visible.thread(id));
+    return todosRuntime.host.workflowTodo(run, stepId, title, allowed ? { key: run.triggerSource === "webhook" || outsideDrivenThread(id) || outsideWorkStaysHere(id) ? CLOUD_OUTSIDE_KEY : openerFrom(id) } : null); },
   chatModel: routineChatModel, rooms: { room: workflowRoom, startTurn: startWorkflowRoomTurn, stopTurn: (groupId, threadId) => interruptRoutineGroupGoal(groupId, threadId) } });
 const teamMemory = new TeamMemory(join(DATA_DIR, "team-memory.json"));
 const teamMemoryRequests = createTeamMemoryRequests({ teamMemory, store, sectionKey: sectionContextKey, decide: (row) => appendDecision(DATA_DIR, row) });
@@ -11326,7 +11329,7 @@ const routineShownInTurn = (routine: Routine, threadId: string): boolean => {
   return seen === "open" || (seen !== "closed" && routineVisible(routine, seen) && startVisible({ botId: routine.botId, workflowId: routine.workflowId }, seen, workflowBotsOf));
 };
 /** A run of a webhook or an app trigger in a bot's turn: shown by the bots and chats the run itself used. */
-const startRunShownInTurn = (run: RoutineRun, threadId: string): boolean => {
+const startRunShownInTurn = (run: Parameters<typeof startRunVisible>[0], threadId: string): boolean => {
   if (memberTurnHidesTriggers(threadId)) return false;
   const seen = turnReaders.visibility(threadId);
   if (seen === "closed") return !run.workflowId;
@@ -12665,7 +12668,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     // A member reaches a restricted bot, its threads, rooms, routines and files exactly as an id that does not exist.
     const viewer = viewerFor(auth), visible = visibleTo(viewer);
-    const subject = visible.everything ? null : pathSubject(path);
+    const subject = visible.everything && !visible.member ? null : pathSubject(path);
     const hidden = subject && !subjectVisible(subject, visible) ? notFoundFor(subject) : hiddenThreadRefusal(req, path, url.searchParams, visible, (botId) => store.bot(botId)?.threadId);
     if (hidden) return json(res, 404, { error: hidden }); const refused = botAccess.accessRefusal(req, auth, method, path, visible); if (refused) return json(res, 403, refused); const walledOffRequest = departmentAccess.refuses(auth, path); if (walledOffRequest) return json(res, 403, { error: walledOffRequest });
     // Every bot a member is sent (on a Team Cloud an admin's too) comes narrowed to what they may see once the request is done (memberBot).
@@ -13870,7 +13873,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           bots: personalReach.peers(store.bots, internalSender, internalCapability.threadId).map(bot => ({ id: bot.id, name: bot.name, title: bot.title, section: bot.section, busy: bot.busy })),
           rooms, note: "Each bot uses its own environment and permissions. To give a teammate a file, pass it with coordinate_bots files; a bare path only works when the recipient can already read it." });
       }
-      if (path === "/api/internal/board-close" && (method === "GET" || method === "POST")) { const body = method === "POST" ? await readInternalBody() : null; if (body) requireActiveInternalCapability(); const answer = boardCloseAnswer({ sources: boardSources, closures: boardClosures, bot: internalSender, botOf: (id) => store.bot(id) ?? undefined, teamCloud: CLOUD_TEAM !== null, readable: (card) => (card.kind !== "todo" || !card.todoId || ((todo) => todo !== undefined && todoReads.turnMayRead(internalCapability.threadId, todo))(todosRuntime.store.get(card.todoId))) && (CLOUD_TEAM === null || (Boolean(card.threadId) && mayRead(teamHost.audienceOf(card.threadId!), teamHost.audienceOf(internalCapability.threadId)))), closeTodo: (todoId, botId) => todosRuntime.closeTodo(todoId, { kind: "bot", botId }) }, body); return json(res, answer.status, answer.body); } if (method === "POST" && path === "/api/internal/retry-thread") {
+      if (path === "/api/internal/board-close" && (method === "GET" || method === "POST")) { const body = method === "POST" ? await readInternalBody() : null; if (body) requireActiveInternalCapability(); const answer = boardCloseAnswer({ sources: boardSources, runShown: (run) => startRunShownInTurn(run, internalCapability.threadId), closures: boardClosures, bot: internalSender, botOf: (id) => store.bot(id) ?? undefined, teamCloud: CLOUD_TEAM !== null, readable: (card) => (card.kind !== "todo" || !card.todoId || ((todo) => todo !== undefined && todoReads.turnMayRead(internalCapability.threadId, todo))(todosRuntime.store.get(card.todoId))) && (CLOUD_TEAM === null || (Boolean(card.threadId) && mayRead(teamHost.audienceOf(card.threadId!), teamHost.audienceOf(internalCapability.threadId)))), closeTodo: (todoId, botId) => todosRuntime.closeTodo(todoId, { kind: "bot", botId }) }, body); return json(res, answer.status, answer.body); } if (method === "POST" && path === "/api/internal/retry-thread") {
         const body = await readInternalBody();
         const from = internalSender;
         const fromThreadId = internalCapability.threadId;
@@ -14541,6 +14544,8 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     let routineMatch = path.match(/^\/api\/routines\/([\w-]+)\/run$/);
     if (routineMatch && method === "POST") {
+      const existing = routines!.listRoutines().find((routine) => routine.id === routineMatch![1]);
+      const refused = workflowLinkRefusal({}, existing, auth, workflows, botAccess); if (refused) return json(res, 403, { error: refused });
       const run = routines!.runNow(routineMatch[1]);
       if (run && (CLOUD_HOME ? cloudOwnerSession(auth) : ownerOrAdmin(auth))) ownerStartedRoutineRuns.add(run.id);
       return run ? json(res, 201, { run }) : json(res, 404, { error: "no such routine" });

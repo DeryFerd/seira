@@ -104,7 +104,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     id: "workflows",
     name: "Workflows",
     place: "Automations → Workflows",
-    does: "Steps that bots take in order, saved on a canvas. It runs only when a routine uses it. Make one with New workflow, Draw a workflow instead, or Draw as workflow on a reply. A bot can read, make and link workflows.",
+    does: "Build steps on the canvas or select Draw as workflow on a reply. Start workflows from routines, webhooks or app events. Use rules without AI or add bot steps. Review agent proposals and compare sample results before you save.",
     tools: ["workflow"],
     releaseNotes: ["workflows", "drawFromReply", "botWorkflows"],
     automationViews: ["workflows"],
