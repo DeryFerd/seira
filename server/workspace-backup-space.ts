@@ -1,5 +1,6 @@
 import { statfsSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { omittedFromWorkspaceBackup } from "./workspace-backup-policy.ts";
 import { partSizes, type BackupPart } from "./workspace-backup-parts.ts";
 
 export type FreeSpace = (path: string) => { bavail: number | bigint; bsize: number | bigint };
@@ -9,7 +10,7 @@ const MARGIN_BYTES = 64 * 1024 ** 2;
 /** Bytes of regular files under a folder; links, unreadable entries, the backup folder and dependency folders are left out.
  * Parts named in `leaveOut` are not counted. */
 export function dataBytes(root: string, leaveOut: readonly BackupPart[] = []): number {
-  return Object.values(partSizes(root, leaveOut)).reduce((total, bytes) => total + bytes, 0);
+  return Object.values(partSizes(root, leaveOut, omittedFromWorkspaceBackup)).reduce((total, bytes) => total + bytes, 0);
 }
 
 /** The encrypted archive holds the data once, and the short copies of the databases (made with the native backup call) once more. */
@@ -37,7 +38,9 @@ export function assertBackupSpace(directory: string, dataRoot: string, statfs: F
     free = Number(stats.bavail) * Number(stats.bsize);
   } catch { return; }
   if (!Number.isFinite(free)) return;
-  const needed = backupSpaceNeeded(dataBytes(dataRoot, leaveOut), databaseBytes(dataRoot, databases));
+  // SQLite can include pages from the write-ahead log in both the snapshot and the archive.
+  const pending = databaseBytes(dataRoot, databases.map((name) => `${name}-wal`));
+  const needed = backupSpaceNeeded(dataBytes(dataRoot, leaveOut) + pending, databaseBytes(dataRoot, databases) + pending);
   if (free >= needed) return;
   throw new Error(`This backup needs about ${sizeText(needed)} of free disk space, and ${sizeText(free)} is free. Free some space and try again.`);
 }

@@ -10,6 +10,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { writeFileAtomic } from "./atomic.ts";
 import { boxRefusal } from "./bot-box/egress-gate.ts";
 import { openGate, resolveTarget } from "./browser/egress/gate.ts";
+import { createCacheRetention } from "./workspace-retention.ts";
 
 /** A thread folder is `<root>/<bot>/<thread>`: this returns `<root>`. */
 const workspaceRoot = (threadFolder: string): string => dirname(dirname(resolve(threadFolder)));
@@ -105,7 +106,7 @@ export interface OriginEgress {
 export type OpenEgress = () => Promise<OriginEgress>;
 
 export interface PrunedClone { path: string; origin: string; branch: string | null; head: string; refs?: Array<{ name: string; sha: string }>; prunedAt: number }
-export interface PruneResult { removed: string[]; kept: Array<{ path: string; reason: string }>; freedBytes: number }
+export interface PruneResult { removed: string[]; kept: Array<{ path: string; reason: string }>; freedBytes: number; cachesRemoved: number }
 
 class Keep extends Error {}
 
@@ -568,23 +569,41 @@ export async function measureOutsideClones(root: string, limits: { maxEntries?: 
   } catch { return none; } finally { await rootHandle?.close().catch(() => {}); }
 }
 
-export async function pruneTaskWorkspaces(deps: PruneDeps): Promise<PruneResult> {
+function rotate(items: string[], pass: number) {
+  if (!items.length || !pass) return items;
+  const first = pass % items.length;
+  return items.slice(first).concat(items.slice(0, first));
+}
+
+export async function pruneTaskWorkspaces(deps: PruneDeps, pass = 0): Promise<PruneResult> {
   const now = deps.now ?? Date.now, idleMs = deps.idleMs ?? IDLE_MS;
-  const result: PruneResult = { removed: [], kept: [], freedBytes: 0 };
+  const result: PruneResult = { removed: [], kept: [], freedBytes: 0, cachesRemoved: 0 };
+  const rootIdentity = lstatSync(deps.root, { throwIfNoEntry: false });
+  if (!rootIdentity?.isDirectory()) return result;
   const root = realpathSync(deps.root);
+  const caches = createCacheRetention(deps.root, rootIdentity, now());
   const idleEnough = (state: PruneThread, cloneAge: number): boolean => state.archived || now() - (state.activityAt ?? cloneAge) >= idleMs;
   const check = deps.origin ?? publicHttpsOrigin(), openEgress = deps.egress ?? openPublicEgress;
   const staging = serverStaging(root);
   await sweepRemovals(root);
   await sweepStaging(staging, now());
-  for (const botId of (await subdirectories(root)).filter((name) => !name.startsWith("."))) {
-    for (const threadId of await subdirectories(join(root, botId))) {
+  const bots = (await subdirectories(root)).filter((name) => !name.startsWith("."));
+  for (const botId of rotate(bots, pass)) {
+    for (const threadId of rotate(await subdirectories(join(root, botId)), Math.floor(pass / bots.length))) {
       const folder = join(root, botId, threadId);
       const state = deps.thread(botId, threadId);
       if (!state || state.busy) continue;
+      const initialUse = useCount(botId, threadId);
+      let interrupted = false;
+      await caches.prune(botId, threadId, state, () => {
+        const current = deps.thread(botId, threadId);
+        if (!current || current.busy || current.activityAt !== state.activityAt || useCount(botId, threadId) !== initialUse) interrupted = true;
+        return interrupted ? null : current;
+      });
+      if (interrupted || useCount(botId, threadId) !== initialUse) continue;
       for (const clone of await findClones(folder)) {
         try {
-          const seen = useCount(botId, threadId);
+          if (useCount(botId, threadId) !== initialUse) break;
           // Read before the fetch, which itself touches the .git folder.
           const cloneAge = state.activityAt === null ? statSync(join(clone, ".git")).mtimeMs : 0;
           if (!idleEnough(state, cloneAge)) continue;
@@ -596,7 +615,7 @@ export async function pruneTaskWorkspaces(deps: PruneDeps): Promise<PruneResult>
           writeManifest(folder, [...kept, entry]);
           // From the fresh checks to the rename nothing awaits, so no turn can start in between.
           const fresh = deps.thread(botId, threadId);
-          if (!fresh || fresh.busy || !idleEnough(fresh, cloneAge) || useCount(botId, threadId) !== seen) throw new Keep("in-use");
+          if (!fresh || fresh.busy || !idleEnough(fresh, cloneAge) || useCount(botId, threadId) !== initialUse) throw new Keep("in-use");
           const now2 = lstatSync(clone), folderNow = lstatSync(folder);
           const inside = (base: string, path: string): boolean => relative(base, path).split(sep).every((part) => part && part !== "..") && relative(base, path) !== "";
           if (now2.isSymbolicLink() || folderNow.isSymbolicLink() || now2.ino !== identity.ino || now2.dev !== identity.dev || folderNow.ino !== folderIdentity.ino
@@ -620,6 +639,8 @@ export async function pruneTaskWorkspaces(deps: PruneDeps): Promise<PruneResult>
       }
     }
   }
+  result.cachesRemoved = caches.result.removed;
+  result.freedBytes += caches.result.bytes;
   return result;
 }
 
@@ -741,17 +762,17 @@ export function diskIsLow(dir: string, stat: FsStats = statfsSync as unknown as 
 
 export function startWorkspacePrune(deps: PruneDeps & { log?: (line: string) => void }): () => void {
   const log = deps.log ?? (() => {});
-  let running = false, lastRun = 0;
+  let running = false, lastRun = 0, pass = 0;
   const tick = async (): Promise<void> => {
     const low = diskIsLow(deps.root);
     if (running || (!low && Date.now() - lastRun < 6 * 3_600_000)) return;
     running = true;
     try {
-      const result = await pruneTaskWorkspaces({ ...deps, idleMs: low ? LOW_DISK_IDLE_MS : IDLE_MS });
+      const result = await pruneTaskWorkspaces({ ...deps, idleMs: low ? LOW_DISK_IDLE_MS : IDLE_MS }, pass++);
       lastRun = Date.now();
       const outside = await measureOutsideClones(deps.root).catch(() => null);
       const outsideNote = !outside ? "" : outside.complete ? `, outside clones ${Math.round(outside.bytes / 2 ** 20)} MiB when scanned` : outside.unsupported ? ", outside clones not measured here" : ", outside clones not fully measured";
-      log(`task workspaces: removed ${result.removed.length} clone(s), ${summarizeKept(result.kept)}, freed ${Math.round(result.freedBytes / 2 ** 20)} MiB${outsideNote}${low ? " (low disk)" : ""}`);
+      log(`task workspaces: removed ${result.removed.length} clone(s), ${result.cachesRemoved} cache(s), ${summarizeKept(result.kept)}, freed ${Math.round(result.freedBytes / 2 ** 20)} MiB${outsideNote}${low ? " (low disk)" : ""}`);
     } catch (error) {
       log(`task workspaces: prune failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally { running = false; }
