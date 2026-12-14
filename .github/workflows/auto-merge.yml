@@ -1,0 +1,44 @@
+name: Automatic merge
+
+# The App token must stay in the auto-merge environment. Only main can use this environment.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: queue a reviewed pull request
+    if: ${{ vars.AUTO_MERGE == 'on' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: auto-merge
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: scripts/auto-merge.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ secrets.AUTO_MERGE_APP_ID }}
+          private-key: ${{ secrets.AUTO_MERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+      - name: Merge finished pull requests
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          AUTO_MERGE_REVIEWERS: ${{ vars.AUTO_MERGE_REVIEWERS }}
+        run: node scripts/auto-merge.mjs

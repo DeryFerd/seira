@@ -318,6 +318,44 @@ After a release, it closes the milestone of that release and opens the next one.
 It never replaces a milestone that a person set.
 The workflow is not part of the `CI` gate, so a failed run does not block a
 merge. See the [Milestones section of Releasing](releasing.md#milestones).
+When the next release is due, it opens a `Release v<version>` issue for an
+agent (see the same section).
+
+## Automatic merge
+
+The `auto-merge.yml` workflow checks pull requests every 15 minutes or after a manual start.
+It runs only on `main` when `AUTO_MERGE` is `on`.
+Each run can add one reviewed head commit to the GitHub merge queue for `main`.
+The workflow stops if GitHub does not confirm the queue entry.
+Only the queue can merge the pull request.
+GitHub checks each merge group against the current base, including changes that arrive after the workflow checks `main`.
+
+The queue entry requires all these conditions.
+
+- The merge queue uses `SQUASH` and `ALLGREEN`. The pull request has no queue entry.
+- The pull request targets `main` and comes from this repository.
+- GitHub permits a merge. The pull request is ready for review.
+- The latest review from `seira-roctis[bot]` approves the head commit.
+- The latest review from `seira-raskreia[bot]` approves the head commit unless all changes affect only test files.
+- Each additional reviewer in `AUTO_MERGE_REVIEWERS` approves the head commit. Separate names with spaces or commas.
+- GitHub reports approval and no open review threads. No reviewer requests changes.
+- The latest GitHub Actions `CI` checks pass on the head commit and the current `main` commit.
+- No label in `EXCLUDED_LABELS` in `scripts/auto-merge.mjs` applies.
+
+A maintainer merges all release pull requests and all changes to `package.json`, `CODEOWNERS`, `.github/` or `scripts/`.
+The workflow checks both names of each file that changes its name.
+The log gives the reason for each hold after the initial draft and label checks.
+
+### The `auto-merge` environment
+
+Keep `AUTO_MERGE` off until a maintainer approves the workflow and its permissions.
+Use a separate GitHub App for this repository.
+Give it `Contents: write`, `Pull requests: write` and `Checks: read`.
+Keep the branch rules and CI requirements in force.
+Do not grant the App a ruleset bypass.
+Require the `CI` check on each merge group.
+Restrict the `auto-merge` environment to `main`.
+Store `AUTO_MERGE_APP_ID` and `AUTO_MERGE_APP_PRIVATE_KEY` in that environment.
 
 ## Required check
 

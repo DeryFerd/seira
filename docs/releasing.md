@@ -863,5 +863,16 @@ It also puts the issues that the pull request closes into that milestone.
 The pull request that changes `version` in `package.json` goes into the milestone of that version.
 A published release closes its milestone and opens the milestone of the next patch version.
 The workflow never replaces a milestone that a person set.
-A maintainer has no step to do.
 To plan an open issue for a release, set its milestone by hand.
+
+After each push to `main`, the workflow checks the next milestone.
+The current version must be published, and the next milestone must have changes and no open items.
+The workflow opens a `Release v<version>` issue after 25 changes or 24 hours since the last release.
+The issue lists the changes and the instructions in [step 1](#1-bump-the-version-in-a-pull-request).
+The workflow confirms that this is the first open issue with that title.
+It then adds `agent-ready`, `P2` and `area: ci` in one request.
+If that check fails, the issue stays out of the agent queue.
+An agent claims the issue and opens the pull request.
+A maintainer must merge the release pull request after review and a successful `CI` check.
+The `Release` workflow then publishes the release.
+An open item in the milestone or an open `P0` issue holds the release.

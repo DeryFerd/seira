@@ -52,6 +52,8 @@ const packageWorkflows = packageFiles.map((file) => [file, workflows.get(file)!]
 const IMAGE = "server-image.yml";
 const NPM = "npm-publish.yml";
 const MILESTONES = "milestones.yml";
+const AUTO_MERGE = "auto-merge.yml";
+const AUTO_MERGE_ENV = "auto-merge";
 const CONTRIBUTORS = "contributors.yml";
 const CLAIMS = "issue-claims.yml";
 const SMOKE = "server-image-smoke.yml";
@@ -80,6 +82,7 @@ const READ_TOKEN = "GH_TOKEN: ${{ github.token }}";
 const APP_TOKEN = /GH_TOKEN: \$\{\{ steps\.[a-z]+\.outputs\.token \}\}/g;
 const APP_TOKEN_ACTION = "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc";
 const APP_SECRETS = { "app-id": "${{ secrets.RELEASE_APP_ID }}", "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}" };
+const MERGE_APP_SECRETS = { "app-id": "${{ secrets.AUTO_MERGE_APP_ID }}", "private-key": "${{ secrets.AUTO_MERGE_APP_PRIVATE_KEY }}" };
 const FLATPAK_ENV = "flatpak";
 const ATTACH = "attach";
 const isAttach = (file: string, id: string) => (file === MACOS || file === WINDOWS) && id === ATTACH;
@@ -989,7 +992,7 @@ describe("msstore publish workflow", () => {
 
 describe("CI workflows", () => {
   it("lists each permitted workflow", () => {
-    expect(files).toEqual([VENDOR, "ci.yml", CONTRIBUTORS, "deploy-e2e.yml", "docs-links.yml", CLAIMS, MAS, MILESTONES, MSSTORE, NPM, ...packageFiles, RELEASE, SMOKE, IMAGE, "server-sandbox-e2e.yml", SNAP]);
+    expect(files).toEqual([AUTO_MERGE, VENDOR, "ci.yml", CONTRIBUTORS, "deploy-e2e.yml", "docs-links.yml", CLAIMS, MAS, MILESTONES, MSSTORE, NPM, ...packageFiles, RELEASE, SMOKE, IMAGE, "server-sandbox-e2e.yml", SNAP]);
   });
 
   it("runs on pull requests, merge queue entries, pushes to main and manual starts only", () => {
@@ -1065,6 +1068,10 @@ describe("CI workflows", () => {
           expect(job.environment, where).toBe(FLATPAK_ENV);
           continue;
         }
+        if (file === AUTO_MERGE && id === "merge") {
+          expect(job.environment, where).toBe(AUTO_MERGE_ENV);
+          continue;
+        }
         expect(["release", "release-approval"], where).toContain(job.environment);
         if (job.environment !== "release-approval") continue;
         expect(id, where).toBe("approval");
@@ -1113,7 +1120,7 @@ describe("CI workflows", () => {
     }
   });
 
-  it("reads no token, except the server image workflow once to sign in to the registry, the macOS commit step once to read the repository, the macOS and Windows attach steps once each to upload to the release, the release workflow once in each job that calls the GitHub API with the job token, and the release App token in the jobs that tag and publish, the milestones step once to call the GitHub API, the contributors step once to call the GitHub API and the issue claims step once to call the GitHub API", () => {
+  it("limits token use to the approved workflow steps", () => {
     expect(texts.get(IMAGE)!.split(LOGIN)).toHaveLength(2);
     expect(texts.get(IMAGE)!.split(READ_TOKEN)).toHaveLength(2);
     expect(texts.get(NPM)!.split(READ_TOKEN)).toHaveLength(3);
@@ -1126,8 +1133,10 @@ describe("CI workflows", () => {
     expect(texts.get(MILESTONES)!.split(READ_TOKEN)).toHaveLength(2);
     expect(texts.get(CONTRIBUTORS)!.split(READ_TOKEN)).toHaveLength(2);
     expect(texts.get(CLAIMS)!.split(READ_TOKEN)).toHaveLength(2);
+    expect(texts.get(AUTO_MERGE)!.split(READ_TOKEN)).toHaveLength(1);
+    expect(texts.get(AUTO_MERGE)!.match(APP_TOKEN)).toHaveLength(1);
     for (const [file, original] of texts) {
-      const text = (file === IMAGE ? original.replace(LOGIN, "") : original).replaceAll(READ_TOKEN, "").replaceAll(file === RELEASE ? APP_TOKEN : "\0", "");
+      const text = (file === IMAGE ? original.replace(LOGIN, "") : original).replaceAll(READ_TOKEN, "").replaceAll(file === RELEASE || file === AUTO_MERGE ? APP_TOKEN : "\0", "");
       for (const forbidden of ["github.token", "GITHUB_TOKEN", "GH_TOKEN"]) {
         expect(text, `${file} reads ${forbidden}`).not.toContain(forbidden);
       }
@@ -1147,7 +1156,7 @@ describe("CI workflows", () => {
           continue;
         }
         expect(job, `${file} job ${id} passes secrets on`).not.toHaveProperty("secrets");
-        const owner = file === SNAP ? "snap-store" : file === MSSTORE ? "microsoft-store" : file === RELEASE && id === "flatpak" ? FLATPAK_ENV : "release";
+        const owner = file === AUTO_MERGE ? AUTO_MERGE_ENV : file === SNAP ? "snap-store" : file === MSSTORE ? "microsoft-store" : file === RELEASE && id === "flatpak" ? FLATPAK_ENV : "release";
         if (count(JSON.stringify(job)) > 0) expect(job.environment, `${file} job ${id}`).toBe(owner);
       }
     }
@@ -1161,9 +1170,9 @@ describe("CI workflows", () => {
         for (const step of stepsOf(job)) {
           const where = `${file} job ${id} step ${step.name ?? step.uses}`;
           // The release App token action takes the App id and the key as inputs. Its pinned version and the two exact secret names are the only exception.
-          const appToken = file === RELEASE && step.uses === APP_TOKEN_ACTION;
+          const appToken = (file === RELEASE || file === AUTO_MERGE) && step.uses === APP_TOKEN_ACTION;
           if (appToken) {
-            expect(step.with, where).toMatchObject(APP_SECRETS);
+            expect(step.with, where).toMatchObject(file === AUTO_MERGE ? MERGE_APP_SECRETS : APP_SECRETS);
             expect(JSON.stringify({ ...step, with: undefined, env: undefined }), where).not.toContain("secrets.");
           } else expect(JSON.stringify({ ...step, env: undefined }), where).not.toContain("secrets.");
           for (const value of Object.values(step.env ?? {})) {
@@ -1174,8 +1183,8 @@ describe("CI workflows", () => {
     }
   });
 
-  it("reads a secret only in the Microsoft Store publish workflow, in the macOS package workflow, for the Apple signature, in the release workflow, in the server image workflow and in the snap publish workflow", () => {
-    expect(files.filter((file) => texts.get(file)!.includes("secrets."))).toEqual([MAS, MSSTORE, MACOS, RELEASE, IMAGE, SNAP]);
+  it("limits secret access to the approved workflows", () => {
+    expect(files.filter((file) => texts.get(file)!.includes("secrets."))).toEqual([AUTO_MERGE, MAS, MSSTORE, MACOS, RELEASE, IMAGE, SNAP]);
   });
 
   it("drops the credentials of every checkout", () => {
@@ -1290,6 +1299,52 @@ describe("Milestones workflow", () => {
 
   it("reads no secret and installs no dependency", () => {
     for (const forbidden of ["secrets.", "pnpm", "npm install", "npm ci"]) expect(text).not.toContain(forbidden);
+  });
+});
+
+describe("Automatic merge workflow", () => {
+  const flow = workflows.get(AUTO_MERGE)!;
+  const text = texts.get(AUTO_MERGE)!;
+  const job = flow.jobs.merge!;
+
+  it("starts only on its schedule and on a manual start, one run at a time", () => {
+    expect(flow.on).toEqual({ schedule: [{ cron: "7,22,37,52 * * * *" }], workflow_dispatch: null });
+    expect(flow.concurrency).toEqual({ group: "auto-merge", "cancel-in-progress": false });
+  });
+
+  it("has one job that runs only on main while AUTO_MERGE is on, behind the auto-merge environment, with a read-only job token", () => {
+    expect(Object.keys(flow.jobs)).toEqual(["merge"]);
+    expect(job["runs-on"]).toBe("ubuntu-24.04");
+    expect(job).toHaveProperty("timeout-minutes");
+    expect(job.if).toBe("${{ vars.AUTO_MERGE == 'on' && github.ref == 'refs/heads/main' }}");
+    expect(job.environment).toBe(AUTO_MERGE_ENV);
+    expect(job.permissions).toEqual({ contents: "read" });
+    expect(job.needs).toBeUndefined();
+  });
+
+  it("checks out only the script from main without credentials, mints the App token with named permissions, then runs the script", () => {
+    const steps = stepsOf(job);
+    expect(steps).toHaveLength(3);
+    expect(steps[0]!.uses).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
+    expect(steps[0]!.with).toEqual({
+      ref: "main",
+      "persist-credentials": false,
+      "sparse-checkout": "scripts/auto-merge.mjs",
+      "sparse-checkout-cone-mode": false,
+    });
+    expect(steps[1]!.uses).toBe(APP_TOKEN_ACTION);
+    expect(steps[1]!.with).toEqual({
+      ...MERGE_APP_SECRETS,
+      "permission-contents": "write",
+      "permission-pull-requests": "write",
+      "permission-checks": "read",
+    });
+    expect(steps[2]!.run).toBe("node scripts/auto-merge.mjs");
+    expect(steps[2]!.env).toEqual({ GH_TOKEN: "${{ steps.app.outputs.token }}", AUTO_MERGE_REVIEWERS: "${{ vars.AUTO_MERGE_REVIEWERS }}" });
+  });
+
+  it("installs no dependency", () => {
+    for (const forbidden of ["pnpm", "npm install", "npm ci", "setup-node"]) expect(text).not.toContain(forbidden);
   });
 });
 
