@@ -1,5 +1,7 @@
 import { redactSecretsInText } from "../../shared/redact.ts";
+import type { RunReviewSettings } from "../../shared/usage-flags.ts";
 import type { PriceList } from "../prices.ts";
+import { isPublicError, publicErrorText } from "../public-error.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import type { SpendState } from "../spend.ts";
 import type { UsageCapView } from "../host/usage-cap-gate.ts";
@@ -17,6 +19,8 @@ import {
   type UsageSplitBy,
 } from "../usage-ledger.ts";
 import { rangeBefore, timeZoneOf, usageActivity } from "../usage-activity.ts";
+import type { RunCauses } from "../run-causes.ts";
+import type { RunReview } from "../run-review.ts";
 import { nameChats } from "../usage-chats.ts";
 import { DETAIL_MAX, ERROR_MAX } from "../usage-trace/detail.ts";
 import type { ToolReceipt, TraceRecorder } from "../usage-trace/recorder.ts";
@@ -41,6 +45,13 @@ export interface UsageRouteDeps {
   rowFor(auth: RequestAuth): (row: UsageRow) => UsageRow;
   /** A chat's title and the bot or room it opens on (usage-chats.ts). */
   chat?(threadId: string): UsageChat | null;
+  /** Only the owner turns run reviews on and picks who writes them. */
+  isOwner(auth: RequestAuth): boolean;
+  review: Pick<RunReview, "view" | "set">;
+  /** A bot that can write reviews: it exists and is not hidden. */
+  reviewer(botId: string): boolean;
+  /** The built-in workflow that writes causes; null until the server has it. */
+  causes?(): Pick<RunCauses, "enable" | "disable" | "causeOf"> | null;
 }
 
 const TRACE = /^\/api\/usage\/traces\/([^/]{1,600})$/;
@@ -68,7 +79,7 @@ export function notBilledShare(rows: readonly UsageRow[], onPlan: (instanceId: s
 /** The usage endpoints: trace browsing plus the grouped token and cost summary with its CSV export. */
 export function createUsageRoutes(deps: UsageRouteDeps): RouteHandler {
   const traces = createTraceService({ dataDir: deps.dataDir, recorder: deps.recorder, messages: deps.messages, liveBot: deps.liveBot });
-  return async ({ res, url, path, method, auth, json }) => {
+  return async ({ req, res, url, path, method, auth, json, readBody }) => {
     if (method === "GET" && path === "/api/usage/traces") {
       const range = parseUsageRange(url.searchParams.get("from"), url.searchParams.get("to"));
       if (!range) return json(res, 400, { error: "from and to must be YYYY-MM-DD, from no later than to, at most a year apart" });
@@ -90,12 +101,39 @@ export function createUsageRoutes(deps: UsageRouteDeps): RouteHandler {
       res.setHeader("cache-control", "no-store");
       return found ? json(res, 200, found) : json(res, 404, { error: "no such trace" });
     }
+    if (path === "/api/usage/review" && (method === "GET" || method === "PUT")) {
+      if (!deps.isOwner(auth)) return json(res, 403, { error: "Only the owner can see this" });
+      if (method === "PUT") {
+        const body: unknown = await readBody(req, 1024);
+        const patch = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
+        const on = patch?.on, writer = patch?.writer, causes = patch?.causes;
+        if (!patch || (on !== undefined && typeof on !== "boolean") || (causes !== undefined && typeof causes !== "boolean")
+          || (writer !== undefined && writer !== null && (typeof writer !== "string" || !deps.reviewer(writer)))) {
+          return json(res, 400, { error: "Send on and causes as true or false, and writer as null or a bot that can write reviews" });
+        }
+        const builtIn = causes === undefined ? null : deps.causes?.() ?? null;
+        if (causes !== undefined && !builtIn) return json(res, 503, { error: "Workflows are unavailable." });
+        try {
+          if (causes === true) builtIn!.enable();
+          else if (causes === false) builtIn!.disable();
+        } catch (error) {
+          return json(res, isPublicError(error) ? 503 : 500, { error: publicErrorText(error, "change run reviews", "Run reviews could not be changed.") });
+        }
+        if (!deps.review.set({ ...(on !== undefined ? { on } : {}), ...(writer !== undefined ? { writer } : {}), ...(causes !== undefined ? { causes } : {}) })) return json(res, 500, { ok: false });
+      }
+      const view = deps.review.view();
+      res.setHeader("cache-control", "no-store");
+      return json(res, 200, { on: view.on, writer: view.writer && deps.reviewer(view.writer) ? view.writer : null, causes: view.causes } satisfies RunReviewSettings);
+    }
     if (method === "GET" && path === "/api/usage/flags") {
       const range = parseUsageRange(url.searchParams.get("from"), url.searchParams.get("to"));
       if (!range) return json(res, 400, { error: "from and to must be YYYY-MM-DD, from no later than to, at most a year apart" });
       await flushUsageLedger(deps.dataDir);
       res.setHeader("cache-control", "no-store");
-      return json(res, 200, await traces.flagged(range, deps.canSee(auth)));
+      const flagged = await traces.flagged(range, deps.canSee(auth));
+      const causes = deps.causes?.() ?? null;
+      if (causes) flagged.runs = flagged.runs.map((run) => { const cause = causes.causeOf(run.id); return cause ? { ...run, cause: { text: cause.text, at: cause.at } } : run; });
+      return json(res, 200, flagged);
     }
     if (method === "GET" && path === "/api/usage/activity") {
       const range = parseUsageRange(url.searchParams.get("from"), url.searchParams.get("to"));
