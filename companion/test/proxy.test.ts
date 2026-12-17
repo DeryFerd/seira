@@ -184,6 +184,54 @@ describe("the sidecar in front of an unmodified harness", () => {
     expect(local.status).toBe(403);
   });
 
+  it.each(["fixed", "chunked"])("withholds the %s department rename when a phone loses access during the upload", async (framing) => {
+    let paired = true;
+    let writes = 0;
+    const upstream = createServer((_req, res) => {
+      writes++;
+      res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const handler = createProxyHandler({
+      harnessPort: (upstream.address() as { port: number }).port,
+      authenticate: () => paired ? { id: "phone", browserControlAccess: false, cloudDesktopAccess: false } : null,
+      redeem: () => ({ error: "not pairing", code: "pairing_code_wrong" }),
+      serverName: () => "Test computer",
+    });
+    const relay = createServer(handler);
+    try {
+      relay.listen(0, "127.0.0.1");
+      await once(relay, "listening");
+      const url = `http://127.0.0.1:${(relay.address() as { port: number }).port}/api/sidebar-sections?section=Sales`;
+      const body = JSON.stringify({ name: "Revenue" });
+      const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+      const client = request(url, { method: "PATCH", headers, signal: AbortSignal.timeout(5000) });
+      const response = once(client, "response") as Promise<[IncomingMessage]>;
+      if (framing === "fixed") client.setHeader("content-length", Buffer.byteLength(body));
+      relay.once("request", (req) => req.once("data", () => {
+        paired = false;
+        if (framing === "fixed") handler.disconnectDevice("phone");
+        client.end(body.slice(1));
+      }));
+      client.write(body[0]);
+      const [denied] = await response;
+      denied.resume();
+      expect(denied.statusCode).toBe(401);
+      expect(writes).toBe(0);
+      paired = true;
+      const accepted = await fetch(url, { method: "PATCH", headers, body, signal: AbortSignal.timeout(5000) });
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({});
+      expect(writes).toBe(1);
+    } finally {
+      for (const server of [relay, upstream]) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  });
+
   it("rejects an event stream revoked while upstream headers are pending", async () => {
     let valid = true;
     let sendHeaders = () => {};

@@ -43,6 +43,14 @@ export class DepartmentFolders {
     this.save(next);
   }
 
+  /** The store commits before the folder file. A failed write could leave a renamed department without its limits.
+   * A phone must also avoid old grants and inherited keys at the destination. */
+  renameRisksAccess(from: string, to: string): boolean {
+    const source = sectionKey(from);
+    const target = sectionKey(to);
+    return source !== target && (source in this.departments || target in this.departments);
+  }
+
   rename(from: string, to: string): void {
     const source = sectionKey(from);
     const access = this.departments[source];

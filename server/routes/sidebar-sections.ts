@@ -1,8 +1,11 @@
 import { z } from "zod";
 
 import type { WireBot } from "../../shared/wire.ts";
+import type { VisibleSet } from "../bot-visibility.ts";
+import type { RequestAuth } from "../request-auth.ts";
+import type { SessionRegistry } from "../sessions.ts";
 import { sectionKey, type BotRecord, type Store } from "../store.ts";
-import { fromPairedDevice } from "./paired-device.ts";
+import { companionAccessCurrent, fromPairedDevice } from "./paired-device.ts";
 import { USER_ERROR, userError, type UserErrorKey } from "../user-errors.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 
@@ -16,11 +19,14 @@ export function storeRefusal(error: string): { error: string; errorKey?: UserErr
 
 export interface SidebarSectionRouteDeps {
   store: Store;
+  sessions: Pick<SessionRegistry, "isLive">;
   maxBots: number;
   assertComputerChangeIdle(before: BotRecord, after: BotRecord): void;
   wireBot(bot: BotRecord): WireBot;
   /** Filing the bot under `section` (undefined: no department) gives it other folder access than it has now. */
   folderAccessChanges(botId: string, section: string | undefined): boolean;
+  renameChangesFolders(from: string, to: string): boolean;
+  visibleFor(auth: RequestAuth): Pick<VisibleSet, "bot" | "group" | "sections">;
   /** A department was renamed (`to`) or deleted (null): what is kept about it by name follows. */
   renamed?(from: string, to: string | null): void;
 }
@@ -49,9 +55,27 @@ export function createSidebarSectionRoutes(deps: SidebarSectionRouteDeps): Route
       }
       let nextName: string | null = null;
       if (method === "PATCH") {
-        const parsed = z.object({ name: z.string().trim().min(1).max(60) }).strict().safeParse(await readBody(req));
+        const body = await readBody(req);
+        if ((auth.kind === "session" && !deps.sessions.isLive(auth.session.id)) || !companionAccessCurrent(req, auth)) {
+          return json(res, 401, { error: "unauthorized: this session has expired or was revoked" });
+        }
+        const parsed = z.object({ name: z.string().trim().min(1).max(60) }).strict().safeParse(body);
         if (!parsed.success) return json(res, 400, userError("serverError.department.nameLength"));
         nextName = parsed.data.name;
+        if (fromPairedDevice(req, auth)) {
+          const visible = deps.visibleFor(auth);
+          const sections = store.sections;
+          const unseenBot = store.bots.some((bot) =>
+            (sectionKey(bot.section) === section || bot.managedSections?.some((name) => sectionKey(name) === section))
+            && (bot.hidden || bot.movedTo || !visible.bot(bot.id)));
+          const unseenGroup = store.groups.some((group) => sectionKey(group.section) === section && !visible.group(group.id));
+          if (unseenBot || unseenGroup || !visible.sections(sections).includes(section)) {
+            return json(res, 404, userError("serverError.department.notFound"));
+          }
+          if (!sections.includes(nextName) && deps.renameChangesFolders(section, nextName)) {
+            return json(res, 403, userError("serverError.department.moveChangesFolders"));
+          }
+        }
       }
       const error = nextName === null ? store.deleteSection(section) : store.renameSection(section, nextName);
       if (error) return json(res, error === "No such department" ? 404 : 409, storeRefusal(error));
