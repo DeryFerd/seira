@@ -306,6 +306,18 @@ for current addresses, model availability and region requirements.
 
 ### Example: GLM through Z.ai or Zhipu BigModel
 
+Open **Settings → AI → Providers**.
+Select **Add provider**.
+Choose **Z.ai GLM Coding Plan**.
+Enter the plan key.
+Seira runs Claude Code with a separate profile at `https://api.z.ai/api/anthropic`.
+You can also select **Z.AI Coding Plan** in `opencode auth login`.
+Choose a `zai-coding-plan/` model in OpenCode.
+See the [supported tools](https://docs.z.ai/devpack/tool/others) and
+[key types](https://docs.z.ai/devpack/notice/api-key-management).
+
+The addresses below are for the general API. A Standard API key can incur separate charges.
+
 Use the `openai-compat` instance above with a general API key from your
 chosen service. Set `config.url` to its OpenAI-compatible base URL:
 

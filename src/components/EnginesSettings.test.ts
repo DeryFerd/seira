@@ -441,6 +441,29 @@ describe("Settings → AI in Simple mode", () => {
   };
   const rows = (html: string) => [...html.matchAll(/data-simple-engine="([^"]+)"/g)].map((match) => match[1]);
 
+  it("offers GLM setup with a ready Claude account and keeps read-only accounts out", () => {
+    fixture.instances = [engine("claude", "claudeAgent", true)];
+    expect(simple()).toContain("data-add-provider");
+    fixture.instances = [engine("claude", "claudeAgent", true, { readOnly: true })];
+    expect(simple()).not.toContain("data-add-provider");
+  });
+
+  it("recognizes a renamed GLM connection and ignores a custom connection with the same name", () => {
+    const account = engine("claude", "claudeAgent", true);
+    const endpoint = {
+      baseUrl: "https://api.z.ai/api/anthropic", tokenSaved: true, models: ["glm-5.4"],
+      opusModel: "", sonnetModel: "", haikuModel: "", smallFastModel: "",
+    };
+    fixture.instances = [account, engine("plan", "claudeAgent", true, {
+      access: "custom", displayName: "My plan", claudeEndpoint: { ...endpoint, preset: "zai-coding-plan" },
+    })];
+    expect(simple()).not.toContain("data-add-provider");
+    fixture.instances = [account, engine("other", "claudeAgent", true, {
+      access: "custom", displayName: "Z.ai GLM Coding Plan", claudeEndpoint: endpoint,
+    })];
+    expect(simple()).toContain("data-add-provider");
+  });
+
   it("lists each ready provider, and each one signed in by subscription, as a row with Manage or Set up", () => {
     fixture.instances = [
       engine("claude", "claudeAgent", true),
