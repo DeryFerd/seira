@@ -257,9 +257,11 @@ posixOnly("who may answer a card on a shared workspace", () => {
     expect((await settledCard(bot.threadId, second))?.card.answeredBy).toEqual({ kind: "loopback" });
   }, 90_000);
 
-  it("lets whoever may answer a card undo its receipt, and no other member", async () => {
+  it("lets whoever may answer a card undo its receipt, and no member", async () => {
     const bot = await makeBot("Undone");
-    const task = await api("POST", `/api/bots/${bot.id}/tasks`, { title: "Bob's thread" }, BOB);
+    // A member's conversation runs without a shell, so its changes to a bot wait on a card and leave no receipt to undo:
+    // the receipt comes from a conversation the admin started.
+    const task = await api("POST", `/api/bots/${bot.id}/tasks`, { title: "Boss's thread" }, BOSS);
     expect(task.status).toBe(201);
     const threadId = task.body.task.threadId as string;
     const minted = await fetch(`${BASE}/api/testing/internal-capability`, {
@@ -274,13 +276,23 @@ posixOnly("who may answer a card on a shared workspace", () => {
     const applied = await proposed.json() as { requestId: string; state: string };
     expect(applied.state, JSON.stringify(applied)).toBe("applied");
 
-    const refused = await api("POST", `/api/threads/${threadId}/undo`, { requestId: applied.requestId }, ADA);
-    expect(refused.status).toBe(403);
-    expect(refused.body.error).toMatch(refusal);
-    const undone = await api("POST", `/api/threads/${threadId}/undo`, { requestId: applied.requestId }, BOB);
+    for (const member of [ADA, BOB]) {
+      const refused = await api("POST", `/api/threads/${threadId}/undo`, { requestId: applied.requestId }, member);
+      expect(refused.status).toBe(403);
+      expect(refused.body.error).toMatch(refusal);
+    }
+    const undone = await api("POST", `/api/threads/${threadId}/undo`, { requestId: applied.requestId }, BOSS);
     expect(undone, JSON.stringify(undone.body)).toMatchObject({ status: 200, body: { ok: true, undone: true } });
     expect((await api("GET", "/api/bots?messages=0", undefined, BOSS)).body.bots.find((candidate: { id: string }) => candidate.id === bot.id).title).toBe("");
   }, 90_000);
+
+  it("names to an admin each bot whose engine keeps a shell in a member's conversation", async () => {
+    await makeBot("Shell desk");
+    const plan = await api("GET", "/api/people/plan", undefined, BOSS);
+    expect(plan.status).toBe(200);
+    expect(plan.body.shellBots).toContain("Shell desk");
+    expect((await api("GET", "/api/people/plan", undefined, ADA)).status).toBe(403);
+  }, 30_000);
 
   it("lets a session-less local service decline but never approve under service trust", async () => {
     const bot = await makeBot("Serviced");

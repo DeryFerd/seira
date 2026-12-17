@@ -1,0 +1,64 @@
+import { describe, expect, it } from "vitest";
+import { createSelfHostedMembers, type SelfHostedMemberDeps } from "./self-hosted-members.ts";
+
+function members(over: Partial<SelfHostedMemberDeps> = {}, starters: Record<string, string> = {}, writers: Record<string, string[]> = {}) {
+  return createSelfHostedMembers({
+    selfHosted: true,
+    shared: () => true,
+    admins: () => new Set(["owner"]),
+    starter: (threadId) => starters[threadId],
+    writers: (threadId) => writers[threadId] ?? [],
+    ...over,
+  });
+}
+
+describe("members on a self-hosted server", () => {
+  it("confines a conversation a member opened, and one a member wrote in", () => {
+    const m = members({}, { a: "ana", b: "owner" }, { b: ["owner", "ana", "owner"] });
+    expect(m.driven("a")).toBe(true);
+    expect(m.driven("b")).toBe(true);
+  });
+
+  it("confines a member's first line in the owner's conversation before it is written there", () => {
+    const m = members();
+    expect(m.sends("ana")).toBe(true);
+    expect(m.sends("owner")).toBe(false);
+    expect(m.sends(undefined)).toBe(false);
+    expect(members({ shared: () => false }).sends("ana")).toBe(false);
+  });
+
+  it("lets a member's turn reach only conversations no other member opened or wrote in", () => {
+    const m = members({}, { a: "ana", b: "ben", c: "owner", d: "owner" }, { c: ["owner", "ana"], d: ["ben"] });
+    expect(m.reads("a", "c")).toBe(true);
+    expect(m.reads("a", "b")).toBe(false);
+    expect(m.reads("a", "d")).toBe(false);
+    expect(m.reads("c", "a")).toBe(true);
+  });
+
+  it("opens work handed on from a member's conversation as that member, even when an admin wrote last", () => {
+    const m = members({}, { a: "owner", b: "owner" }, { a: ["ana", "owner"], b: ["owner"] });
+    expect(m.memberOf("a")).toBe("ana");
+    expect(m.memberOf("b")).toBeUndefined();
+    expect(members({}, { c: "ben" }, { c: ["ana", "ben"] }).memberOf("c")).toBe("ben");
+    expect(members({ shared: () => false }, { a: "ana" }).memberOf("a")).toBeUndefined();
+  });
+
+  it("leaves the owner's own conversations, and ones opened in the app, as they are", () => {
+    const m = members({}, { a: "owner" }, { a: ["owner"], c: [] });
+    expect(m.driven("a")).toBe(false);
+    expect(m.driven("c")).toBe(false);
+  });
+
+  it("confines nothing on a server one person uses, or off a self-hosted server", () => {
+    expect(members({ shared: () => false }, { a: "ana" }).driven("a")).toBe(false);
+    expect(members({ selfHosted: false }, { a: "ana" }).driven("a")).toBe(false);
+  });
+
+  it("counts a person whose admin device is gone as a member", () => {
+    const admins = new Set(["owner", "old-admin"]);
+    const m = members({ admins: () => admins }, { a: "old-admin" });
+    expect(m.driven("a")).toBe(false);
+    admins.delete("old-admin");
+    expect(m.driven("a")).toBe(true);
+  });
+});
