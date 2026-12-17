@@ -1,8 +1,8 @@
 // accept and replyTarget stand in for acceptDirectSend and resolveReplyTarget, which live in server/index.ts (a route
 // module never imports it); accept keeps only the receipt contract and starts no turn.
 import { rmSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer, IncomingMessage, type Server, ServerResponse } from "node:http";
+import { Socket, type AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ContextBreakdown } from "../../shared/context-breakdown.ts";
@@ -128,6 +128,7 @@ async function fixture(over: Partial<Record<keyof BotMessageRouteDeps, unknown>>
     parksBehindCoordination: () => false,
     activeGroupTurnForBot: () => null,
     cloudThreadRefusal: () => null,
+    threadVisible: () => true,
     phoneSecretSubmissions: { hasThread: () => false },
     turnSelection: () => undefined,
     registry: { get: () => ({ instanceId: "claude", driverKind: "claudeAgent" }) },
@@ -180,7 +181,7 @@ async function fixture(over: Partial<Record<keyof BotMessageRouteDeps, unknown>>
     const response = await fetch(`${base}/api/bots/${bot.id}/context`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ threadId }) });
     return { status: response.status, body: await response.json() as Record<string, any> };
   };
-  return { store, bot, threadId, base, state, post, edit, cancelQueued, context, show, row, sent, patches: vi.spyOn(store, "patchMessage") };
+  return { routes, store, bot, threadId, base, state, post, edit, cancelQueued, context, show, row, sent, patches: vi.spyOn(store, "patchMessage") };
 }
 
 describe("POST /api/bots/:id/interrupt on a routine run", () => {
@@ -222,6 +223,19 @@ describe("POST /api/bots/:id/interrupt on a routine run", () => {
   });
 });
 
+it("refuses Start fresh when the phone has lost access to the conversation", async () => {
+  const { store, base, bot, threadId } = await fixture({ threadVisible: () => false });
+  const leaf = store.appendMessage(threadId, { role: "user", kind: "text", text: "hello" });
+  const before = store.messagesFor(threadId).map((message) => message.id);
+  const response = await fetch(`${base}/api/bots/${bot.id}/start-fresh`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ threadId, leafId: leaf.id }),
+  });
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: "no such conversation" });
+  expect(store.messagesFor(threadId).map((message) => message.id)).toEqual(before);
+});
+
 describe("POST /api/bots/:id/context", () => {
   const counted: ContextBreakdown = { tokens: 6000, window: 200000, categories: [{ id: "messages", kind: "used", tokens: 6000 }] };
   /** An engine that has been asked and answers only when the test lets it. */
@@ -234,13 +248,71 @@ describe("POST /api/bots/:id/context", () => {
     return { registry, reached, answer };
   }
 
+  it.each(["context", "start-fresh"])("refuses %s after the companion closes a revoked connection", async (action) => {
+    const { registry, reached, answer } = engine();
+    const { routes, bot, store, threadId } = await fixture({ registry });
+    const before = store.messagesFor(threadId).map((message) => message.id);
+    const leafId = store.activeLeaf(threadId);
+    const req = new IncomingMessage(new Socket());
+    const res = new ServerResponse(req);
+    const url = new URL(`http://localhost/api/bots/${bot.id}/${action}`);
+    const sent: unknown[] = [];
+    const pending = dispatchRoutes(routes, {
+      req, res, url, path: url.pathname, method: "POST",
+      auth: { kind: "loopback", scopes: ["admin", "client"], companionDevice: "phone" },
+      json: (_res, status, body) => { sent.push({ status, body }); },
+      readBody: async () => {
+        if (action === "start-fresh") req.socket.destroy();
+        return { threadId, leafId };
+      },
+    });
+    if (action === "context") await reached;
+    const leaf = vi.spyOn(store, "activeLeaf");
+    req.socket.destroy();
+    answer(counted);
+    await pending;
+    expect(sent).toEqual([{ status: 404, body: { error: "no such conversation" } }]);
+    expect(leaf).not.toHaveBeenCalled();
+    expect(store.messagesFor(threadId).map((message) => message.id)).toEqual(before);
+  });
+
   it("returns the engine's count for the conversation it still holds", async () => {
     const { registry, reached, answer } = engine();
-    const { context, threadId } = await fixture({ registry });
+    const { context, threadId, store } = await fixture({ registry });
     const reading = context();
     await reached;
     answer(counted);
-    expect(await reading).toEqual({ status: 200, body: { threadId, breakdown: counted } });
+    expect(await reading).toEqual({ status: 200, body: { threadId, leafId: store.activeLeaf(threadId), breakdown: counted } });
+  });
+
+  it.each([
+    { reason: "the session loses visibility", status: 404, error: "no such conversation" },
+    { reason: "the thread changes owner", status: 403, error: "not your thread" },
+  ])("withholds the leaf and count if $reason during the lookup", async ({ status, error }) => {
+    const { registry, reached, answer } = engine();
+    let revoked = false;
+    const { store, context } = await fixture({
+      registry,
+      threadVisible: () => !revoked || status !== 404,
+      cloudThreadRefusal: () => revoked && status === 403 ? error : null,
+    });
+    const reading = context();
+    await reached;
+    const leaf = vi.spyOn(store, "activeLeaf");
+    revoked = true;
+    answer(counted);
+    expect(await reading).toEqual({ status, body: { error } });
+    expect(leaf).not.toHaveBeenCalled();
+  });
+
+  it("drops an old count when a new message changes the active leaf", async () => {
+    const { registry, reached, answer } = engine();
+    const { store, context, threadId } = await fixture({ registry });
+    const reading = context();
+    await reached;
+    const leaf = store.appendMessage(threadId, { role: "user", kind: "text", text: "next" });
+    answer(counted);
+    expect(await reading).toEqual({ status: 200, body: { threadId, leafId: leaf.id, breakdown: null } });
   });
 
   it("drops a count the engine returns after the person started fresh while it was counting", async () => {
@@ -252,7 +324,7 @@ describe("POST /api/bots/:id/context", () => {
     await reached;
     expect(startFresh(store, bot.id, threadId)).not.toBeNull();
     answer(counted);
-    expect(await reading).toEqual({ status: 200, body: { threadId, breakdown: null } });
+    expect(await reading).toEqual({ status: 200, body: { threadId, leafId: store.activeLeaf(threadId), breakdown: null } });
   });
 });
 
