@@ -19,11 +19,10 @@ import type { Routine, RoutineRun } from "../routines.ts";
 import { serverLine } from "../server-lines.ts";
 import type { Message, Store } from "../store.ts";
 import type { WaitRecord } from "../waits.ts";
+import { NATIVE_SOON_BELOW } from "../context-budget.ts";
 import { createWarmSummary, WARM_SUMMARY_MIN_TOKENS, WARM_SUMMARY_RETRY_MS, type WarmSummaryOutcome, type WarmSummaryPlan, type WarmSummaryTarget } from "../warm-summary.ts";
 
-/** Claude Code summarizes at the start of a turn once its context passes about 0.81 of its window (162k of 200k measured
- * on a Team trial): from 0.8 the next turn would summarize anyway, so the warm summary starts almost at once. */
-export const NATIVE_SOON_FRACTION = 0.8;
+export { NATIVE_SOON_BELOW };
 /** Kept word for word after a summary: the person's last two messages and everything since. */
 export const KEPT_EXCHANGES = 2;
 /** Seira's fold runs while idle once a conversation is this close to where the next turn would fold it. */
@@ -41,7 +40,7 @@ export interface WarmSummaryHostDeps {
   /** Off with `context.autoCompact: false` or SEIRA_WARM_SUMMARY=0. */
   enabled(): boolean;
   /** Where the engine summarizes by itself, in tokens (Claude Code's --autocompact); undefined when Seira set none. */
-  nativeCompactAt(instanceId: string): number | undefined;
+  nativeCompactAt(instanceId: string, botId: string, threadId: string): number | undefined;
   /** A turn is running or being set up in this conversation, or the bot is busy elsewhere. */
   busy(botId: string, threadId: string): boolean;
   memoryShort(): boolean;
@@ -127,9 +126,9 @@ export function createWarmSummaryHost(deps: WarmSummaryHostDeps) {
       const instance = deps.instance(target.instanceId);
       if (!instance) return null;
       if (!instance.adapter.cacheKeepWarm?.compact) return { way: "harness", soon: false };
-      const at = deps.nativeCompactAt(target.instanceId);
+      const at = deps.nativeCompactAt(target.instanceId, target.botId, target.threadId);
       if (at === undefined || contextTokens === undefined || contextTokens < Math.min(WARM_SUMMARY_MIN_TOKENS, at / 2)) return null;
-      return { way: "native", soon: contextTokens >= at * NATIVE_SOON_FRACTION };
+      return { way: "native", soon: contextTokens >= at - NATIVE_SOON_BELOW };
     },
     hold: ({ botId, threadId }) => {
       if (deps.busy(botId, threadId)) return { reason: "the bot is busy", retry: true };
