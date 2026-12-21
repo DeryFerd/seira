@@ -181,6 +181,8 @@ describe("pages keep Panel's pane 1", () => {
   });
 
   it("leaves pane 1's DOM as it is while Inbox opens", async () => {
+    // Wide enough that the docked Inbox leaves the chat its minimum width, so pane 1 has no reason to fold.
+    vi.stubGlobal("innerWidth", 1920);
     setInboxView(inboxView());
     render();
     await settle();
