@@ -40,7 +40,8 @@ export const APP_FEATURES: readonly AppFeature[] = [
     id: "suggested-next-message",
     name: "Suggested next message",
     place: "The chat box of a bot's own chat, in grey while the box is empty, after the bot answers",
-    does: "A guess at what you might say next, from the bot or from Claude Code. Tab or → puts it in the box and Tab again shows the next one; edit it, then send. It is never sent for you, and typing hides it.",
+    does: "A guess at what you might say next, from the bot or Claude Code. Tab or → puts it in the box, Tab again shows the next. On the phone apps, Space puts it in and other suggestions are rows to tap. Never sent for you.",
+    releaseNotes: ["nextMessage"],
   },
   {
     id: "panel-mode",
@@ -54,6 +55,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Side pane",
     place: "Panel mode: the Screen, Files, Details and Run log buttons at the right of the chat header (a group chat has Details only). Details is the bot's or group chat's panel",
     does: "One pane right of the chat, one view at a time; the newest one opened wins, the Inbox too. Docked from 1280 px wide, over the chat from 1024 px, below that a step after the chat with a back button. Esc or the pressed button closes it.",
+    releaseNotes: ["panelOnePane"],
   },
   {
     id: "install-on-my-server",
@@ -446,6 +448,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     place: "Estates under Tools in the sidebar (in Simple mode, in the menu under the person's name); it was called Published apps before",
     does: "A page or a small app that a bot made and put online at a link. Every one lands on the Estates page with its link, who can open it, a preview and Delete. Publishing needs the person's request. Hosting of apps is part of a Cloud plan.",
     tools: ["publish_page", "unpublish_page", "publish_app", "check_app_hosting"],
+    releaseNotes: ["estates"],
   },
   {
     id: "widgets",
