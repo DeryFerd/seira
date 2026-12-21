@@ -58,6 +58,12 @@ export const APP_FEATURES: readonly AppFeature[] = [
     releaseNotes: ["panelOnePane"],
   },
   {
+    id: "panel-chat",
+    name: "Panel chat",
+    place: "Panel mode: the chat right of the thread list. The turn's receipt is in the side pane under Details, Last turn, and under Run log, with View trace",
+    does: "Flat rows with a head per run of messages; one closed tools line per turn that opens its steps; amber Needs-you cards for a question, an approval or a failed turn, with Retry and Reply instead. Simple's message box with the model picker.",
+  },
+  {
     id: "install-on-my-server",
     name: "Install on my server",
     place: "The + button at the end of the places list, then Connect to a server, then Install on my server (desktop app only)",
