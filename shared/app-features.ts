@@ -60,8 +60,8 @@ export const APP_FEATURES: readonly AppFeature[] = [
   {
     id: "panel-side-pane",
     name: "Side pane",
-    place: "Panel mode: the Screen, Files, Details and Run log buttons at the right of the chat header (a group chat has Details only). Details is the bot's or group chat's panel",
-    does: "One pane right of the chat, one view at a time; the newest one opened wins, the Inbox too. Docked from 1280 px wide, over the chat from 1024 px, below that a step after the chat with a back button. Esc or the pressed button closes it.",
+    place: "Panel mode: the Screen, Files, Details and Run log buttons at the right of the chat header (a group chat has Details only). Details is the bot's or group chat's panel. On a phone, one Side pane button in the chat header opens a sheet with those buttons at its top",
+    does: "One view at a time, the Inbox too. Docked from 1280 px, over the chat from 1024 px, a step after the chat below that; on a phone a half-height sheet the handle makes full. Esc closes it; on a phone also Back, ×, swipe down or a tap above.",
     releaseNotes: ["panelOnePane"],
   },
   {
