@@ -41043,7 +41043,14 @@
       "releaseNotes.items.linkedServersList.title": "02e782d56239fc0bff00e06783720c3df6039a634f2bda55a9dca47626e8da0e",
       "releaseNotes.items.linkedServersList.body": "53dca474a4e717d1675b8fcf1eae7664eae508f03b22e8aeaeb71b75d575b17a",
       "releaseNotes.items.panelNarrow.title": "c760a98bb34a084acc2c91947696be6531ab496ab20ae4534debbb0fadb844a0",
-      "releaseNotes.items.panelNarrow.body": "cb9f58dfa189ad763b507baea6c762e0eda7493bbd012c625fc836ad613e0132"
+      "releaseNotes.items.panelNarrow.body": "cb9f58dfa189ad763b507baea6c762e0eda7493bbd012c625fc836ad613e0132",
+      "panel.row.pinned": "3fab5c181bd28a09b64397df76ae2bfaf1eac182979b5fdb7a342858004f36af",
+      "panel.list": "3e42e385075b9b569620eb6d652cff77b19eab567ee2927d6e1bf901f51d8246",
+      "shortcuts.panel-new-thread": "4fddd6eff865f0c1b1c969d3e5a95e9c566b8d48bcafb6cb1e438a7f00f02c5d",
+      "shortcuts.panel-search": "57bc0bbdf43a85b2825c976d5334204e2eeb96c2fc4c67ea7425c3051bc193ac",
+      "shortcuts.panel-list-move": "5e2dae99961970af291e8d64a841c7c2d0ad1aec1e43764146a4e9470dfe3506",
+      "shortcuts.singleKey": "c50ee5352512fb8d61d15f019834e15b2ce87986e21e8884be924d103dd17704",
+      "shortcuts.singleKey.hint": "6b3d55a037815fbf9681edc97382854a1d34514d21050ab50008acb7b7f61e2b"
     },
     "zh": {
       "server.privateDesktop.downloadCard": "343222ee746bf4ce6ca3d58a60e4b7da390a42b0d0c9b9b695b36a9960fb6df5",
