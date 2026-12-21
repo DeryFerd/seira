@@ -253,8 +253,8 @@ export const APP_FEATURES: readonly AppFeature[] = [
   {
     id: "linked-servers",
     name: "Linked servers",
-    place: "Settings → People → Linked agents, for an admin of a self-hosted server; the /api/linked-servers routes cover the rest (docs/linked-servers.md)",
-    does: "Links this server to a Seira of another owner by a one-time invite. An admin adds an A2A agent by address and token, makes a new token for it (shown once) and removes it in Settings. Bots hand work across at the link's approval cap.",
+    place: "Settings → People → Linked servers and Linked agents, for an admin of a self-hosted server (docs/linked-servers.md)",
+    does: "Admins see linked Seira server names and states. They link servers with a one-time admin API invite. In Settings, they add or remove A2A agents and replace tokens. Bots can hand off work up to the link's approval limit.",
     tools: ["coordinate_bots"],
     releaseNotes: ["linkedAgents"],
   },
