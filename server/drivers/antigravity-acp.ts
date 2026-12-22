@@ -31,13 +31,16 @@ import type { BoxRelay } from "../bot-box/relay.ts";
 import type { ModelCatalog } from "../contracts.ts";
 import type { ChildProcess } from "node:child_process";
 import { antigravityRuntimeArgs, type AntigravityRuntime } from "./antigravity-runtime.ts";
-import { AntigravitySignOutNotSaved, antigravitySignInSeen, noteAntigravitySignInRequired, forgetAntigravitySignIn, signOutAntigravity, watchAntigravityAccountRuntime, type AntigravitySignInSeen } from "./antigravity-sign-in-ledger.ts";
+import { AntigravitySignOutNotSaved, antigravitySignInSeen, assertAntigravityLookupMayStart, trackAntigravityLookup, noteAntigravitySignInRequired, forgetAntigravitySignIn, signOutAntigravity, watchAntigravityAccountRuntime, type AntigravitySignInSeen } from "./antigravity-sign-in-ledger.ts";
 export {
   dropAntigravitySignInMemory,
   antigravityRuntimeIdentity,
   antigravitySignInSeen,
   noteAntigravitySignInRequired,
-  antigravitySignInsStopped,
+  antigravityProfileFree,
+  assertAntigravityLookupMayStart,
+  stopAntigravityLookups,
+  trackAntigravityLookup,
   holdAntigravitySignIn,
   watchAntigravitySignInRuntime,
   watchAntigravityAccountRuntime,
@@ -351,6 +354,8 @@ export class AntigravityAcpClient {
   private readonly cli: boolean;
   /** On Windows a running executable pins its file and directory: do not rename or delete before this settles. */
   readonly exited: Promise<void>;
+  /** The process itself is gone. A program it left behind can hold `exited` back by keeping an output open. */
+  readonly ended: Promise<void>;
 
   constructor(
     runtime: AntigravityRuntime,
@@ -375,6 +380,10 @@ export class AntigravityAcpClient {
     this.child.stderr!.setEncoding("utf8");
     this.child.stderr!.on("data", (chunk: string) => this.consumeDiagnostics(chunk));
     this.child.once("error", (error) => this.failAll(error));
+    this.ended = new Promise((resolve) => {
+      this.child.once("exit", () => resolve());
+      this.child.once("close", () => resolve());
+    });
     this.exited = new Promise((resolve) => {
       this.child.once("close", (code, signal) => {
         if (authorizationUrlFromLine(this.diagnosticBuffer) === null) this.noteDiagnostic(this.diagnosticBuffer);
@@ -705,10 +714,12 @@ export async function probeAntigravityModels(input: {
   };
   // Taken before the first request: a sign-in accepted while this lookup runs is not undone by what it reads.
   const seen = antigravitySignInSeen(input.profile.tokenPath);
+  assertAntigravityLookupMayStart(input.profile.tokenPath);
   const client = new AntigravityAcpClient(input.runtime, input.profile, input.cwd ?? input.profile.directory);
+  trackAntigravityLookup(input.profile.tokenPath, () => client.close(), client.ended);
   // The lookup is an account runtime too: a token it refreshes stays the accepted one, as for a turn's runtime, but only
   // once the lookup has found the account's models. Until then a status read does not take its token.
-  const watch = watchAntigravityAccountRuntime(input.profile.tokenPath, client.exited, false);
+  const watch = watchAntigravityAccountRuntime(input.profile.tokenPath, client.ended, false);
   let catalogReceived = false;
   try {
     const initialized = await client.initialize(remaining(), deadline);

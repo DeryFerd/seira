@@ -6,6 +6,10 @@ import { basename, dirname, join } from "node:path";
 export interface SignInState {
   /** The stamp of the one token a sign-in accepted. Written only by the durable commit of that acceptance. */
   accepted: string | null;
+  /** A hash that names the Google sign-in of the token accepted last. Missing in a state from before it was recorded. */
+  grant?: string;
+  /** The owner signed out, and no sign-in was accepted since: a token that appears then is a leftover. */
+  signedOut?: true;
   refused: string[];
   unaccepted: string[];
   pending: { before: string | null } | null;
@@ -58,7 +62,7 @@ export function readSignInState(tokenPath: string): StoredSignInState {
     if (confirmed !== null && typeof confirmed?.runtime !== "string") return { kind: "untrusted" };
     return {
       kind: "stored",
-      state: { accepted, refused, unaccepted, pending: pending === null ? null : { before: pending.before }, confirmed: confirmed === null ? null : { runtime: confirmed.runtime }, ...(run === null ? {} : { run: { epoch: run.epoch, clean: run.clean } }) },
+      state: { accepted, ...(typeof value?.grant === "string" && /^[0-9a-f]{64}$/u.test(value.grant) ? { grant: value.grant } : {}), ...(value?.signedOut === true ? { signedOut: true as const } : {}), refused, unaccepted, pending: pending === null ? null : { before: pending.before }, confirmed: confirmed === null ? null : { runtime: confirmed.runtime }, ...(run === null ? {} : { run: { epoch: run.epoch, clean: run.clean } }) },
     };
   } catch {
     return { kind: "untrusted" };
