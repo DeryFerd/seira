@@ -85,6 +85,9 @@ export interface BoxRequest {
    * added), not ones Seira built. Security: none of them puts anything of the data folder in the box but the
    * bot's own folders, so an environment value naming a folder there is not made writable. */
   configured?: boolean;
+  /** The Codex home in the data folder that Seira chose for this process (codex.ts). Security: a limited box has only this
+   * one of the engines' homes there, so it must never be a value read from the environment alone. */
+  codexHome?: string;
   /** A host unix socket the box dials out to, so the server can reach a port the engine listens on inside the box's own
    * network, such as a sign-in's callback. Only an isolated box has one. */
   relay?: string;
@@ -242,6 +245,18 @@ function namedInHome(home: string, dataDir: string): (name: string) => string | 
       return real;
     } catch { return null; }
   };
+}
+
+/** One instance's Codex home below the data folder: `providers/<kind>/<sha256 of the instance>/codex`. */
+const CODEX_HOME_IN_DATA = /^providers\/(?:codex-own|chatgpt-plan)\/[0-9a-f]{64}\/codex$/;
+
+/** `path` when it is one instance's Codex home in the data folder and a real folder with no link on the way, else null. */
+function codexHomeInData(dataDir: string, path: string): string | null {
+  const full = resolve(path), name = relative(dataDir, full);
+  if (!isAbsolute(path) || !CODEX_HOME_IN_DATA.test(name.split(sep).join("/"))) return null;
+  try {
+    return statSync(full).isDirectory() && realpathSync(full) === join(realpathSync(dataDir), name) ? full : null;
+  } catch { return null; }
 }
 
 /** The program folders on the server's PATH in the sign-in folders of a limited box, as named in HOME. */
@@ -449,6 +464,10 @@ export function planBox(setup: BoxSetup, request: BoxRequest): BoxPlan {
     }
     if (request.configured && (under(resolve(value), dataDir) || under(dataDir, resolve(value))) && !ownFolders.some((folder) => under(resolve(value), folder))) continue;
     rw(resolve(value));
+  }
+  if (limited && request.codexHome && !request.configured) {
+    const home = codexHomeInData(dataDir, request.codexHome);
+    if (home && !writable.includes(home)) rw(home);
   }
   for (const path of request.rw ?? []) {
     if (limited && (holdsHome(realPathOf(resolve(path))) || holdsHome(resolve(path)))) continue;
