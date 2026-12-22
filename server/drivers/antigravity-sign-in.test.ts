@@ -1221,6 +1221,115 @@ describe("a sign-in the runtime asks for in the middle of a turn", () => {
     expect(await antigravityProfileAuthenticated(profile, runtime)).toBe(false);
   }, 60_000);
 
+  /** A stored token: a refresh keeps its Google sign-in's refresh token, another sign-in brings its own. */
+  const stored = (refreshToken: string, access: string) => JSON.stringify({ client_id: "fixture", client_secret: "fixture", refresh_token: refreshToken, access });
+
+  /** A lookup runtime that rewrites the token when it authenticates, given one, and answers `session/new` with `onSessionNew`. */
+  async function lookupBesideTurn(instanceId: string, onSessionNew: string, rewritten?: string) {
+    const fake = fakeRuntime();
+    const reached = join(fake.directory, "reached");
+    writeFileSync(fake.executable, runtimeSource(`${rewritten === undefined ? "" : `writeFileSync(readFileSync(${JSON.stringify(join(fake.directory, "token-path"))}, "utf8"), ${JSON.stringify(rewritten)}); `}reply(message.id, { result: {} });`)
+      .replace("else reply(", `else if (message.method === 'session/new') { writeFileSync(${JSON.stringify(reached)}, ""); ${onSessionNew} }\n  else reply(`)
+      .replace("import { createInterface }", "import { readFileSync, writeFileSync } from 'node:fs';\nimport { createInterface }"));
+    const runtime = await resolveAntigravityRuntime(fake.executable);
+    const profile = await prepareAntigravityProfile({ instanceId, runtime, baseDir: fake.directory });
+    writeFileSync(join(fake.directory, "token-path"), profile.tokenPath);
+    mkdirSync(dirname(profile.tokenPath), { recursive: true });
+    writeFileSync(profile.tokenPath, stored("own", "first"));
+    confirmAntigravitySignIn(profile.tokenPath, {}, runtime);
+    let end = () => {};
+    acp.watchAntigravityAccountRuntime(profile.tokenPath, new Promise<void>((resolve) => { end = resolve; }));
+    const lookup = probeAntigravityModels({ runtime, profile, fallbackDefault: "gemini", timeoutMs: 2_000 });
+    lookup.catch(() => {});
+    await vi.waitFor(() => expect(existsSync(reached)).toBe(true), { timeout: 10_000 });
+    return {
+      profile, runtime, lookup,
+      signedIn: () => antigravityProfileAuthenticated(profile, runtime),
+      endTurn: async () => { end(); await new Promise((resolve) => setTimeout(resolve, 50)); },
+      // The lookup's runtime exits some time after the lookup itself.
+      lookupExited: async () => { await expect(lookup).rejects.toThrow(); await new Promise((resolve) => setTimeout(resolve, 500)); },
+    };
+  }
+
+  it.each([
+    { how: "times out", onSessionNew: "" },
+    { how: "fails", onSessionNew: "reply(message.id, { error: { code: -32000, message: 'Server overloaded' } });" },
+  ])("does not let a turn's runtime accept another sign-in's token from a lookup that $how before it found the models, and a new sign-in clears it", async ({ how, onSessionNew }) => {
+    const { profile, runtime, signedIn, endTurn, lookupExited } = await lookupBesideTurn(`lookup-unproven-${how.replace(" ", "-")}`, onSessionNew, stored("another", "lookup"));
+    await lookupExited();
+    expect(readFileSync(profile.tokenPath, "utf8")).toBe(stored("another", "lookup"));
+    await endTurn();
+    expect(await signedIn()).toBe(false);
+
+    const key = {};
+    acp.holdAntigravitySignIn(profile.tokenPath, key);
+    expect(existsSync(profile.tokenPath)).toBe(false);
+    writeFileSync(profile.tokenPath, stored("new", "first"));
+    confirmAntigravitySignIn(profile.tokenPath, {}, runtime, key);
+    expect(await signedIn()).toBe(true);
+  }, 60_000);
+
+  it.each([
+    { what: "refreshes the token", rewritten: stored("own", "refreshed by the lookup") },
+    { what: "does not touch the token", rewritten: undefined },
+  ])("keeps the account signed in beside a turn after a lookup that $what and times out", async ({ what, rewritten }) => {
+    const { profile, signedIn, endTurn, lookupExited } = await lookupBesideTurn(`lookup-times-out-${what.split(" ")[0]}`, "", rewritten);
+    // The turn refreshes the token while the lookup still runs.
+    writeFileSync(profile.tokenPath, stored("own", "refreshed by the turn"));
+    await lookupExited();
+    expect(await signedIn()).toBe(true);
+    await endTurn();
+    expect(await signedIn()).toBe(true);
+  }, 60_000);
+
+  it.each([
+    { who: "the old lookup writes its own sign-in's token", written: stored("own", "refreshed by the lookup"), signedIn: false },
+    { who: "the turn refreshes the new sign-in's token", written: stored("new", "refreshed by the turn"), signedIn: true },
+  ])("after another sign-in replaced the one a lookup started on, and $who, the account reads signed in: $signedIn", async ({ written, signedIn: expected }) => {
+    const { profile, runtime, signedIn, endTurn, lookupExited } = await lookupBesideTurn(`lookup-replaced-${expected}`, "");
+    await endTurn();
+    const key = {};
+    acp.holdAntigravitySignIn(profile.tokenPath, key);
+    writeFileSync(profile.tokenPath, stored("new", "first"));
+    confirmAntigravitySignIn(profile.tokenPath, {}, runtime, key);
+    let endNewTurn = () => {};
+    acp.watchAntigravityAccountRuntime(profile.tokenPath, new Promise<void>((resolve) => { endNewTurn = resolve; }));
+    writeFileSync(profile.tokenPath, written);
+    await lookupExited();
+    endNewTurn();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await signedIn()).toBe(expected);
+  }, 60_000);
+
+  it("does not remove an unproven token through a linked folder", async () => {
+    const { profile, endTurn, lookupExited } = await lookupBesideTurn("lookup-linked-folder", "", stored("another", "lookup"));
+    await lookupExited();
+    await endTurn();
+    const folder = dirname(profile.tokenPath);
+    renameSync(folder, `${folder}-moved`);
+    symlinkSync(`${folder}-moved`, folder);
+    expect(() => acp.holdAntigravitySignIn(profile.tokenPath, {})).toThrowError(/right now/u);
+    expect(existsSync(profile.tokenPath)).toBe(true);
+  }, 60_000);
+
+  it("leaves the token of a sign-in under way to that sign-in when a lookup exits without finding the models", async () => {
+    const fake = fakeRuntime();
+    const runtime = await resolveAntigravityRuntime(fake.executable);
+    const profile = await prepareAntigravityProfile({ instanceId: "lookup-during-sign-in", runtime, baseDir: fake.directory });
+    mkdirSync(dirname(profile.tokenPath), { recursive: true });
+    writeFileSync(profile.tokenPath, JSON.stringify({ fixture: "an old sign-in" }));
+    confirmAntigravitySignIn(profile.tokenPath, {}, runtime);
+    let endLookup = () => {};
+    acp.watchAntigravityAccountRuntime(profile.tokenPath, new Promise<void>((resolve) => { endLookup = resolve; }), false);
+    const key = {};
+    acp.holdAntigravitySignIn(profile.tokenPath, key);
+    writeFileSync(profile.tokenPath, JSON.stringify({ fixture: "the new sign-in" }));
+    endLookup();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    confirmAntigravitySignIn(profile.tokenPath, {}, runtime, key);
+    expect(await antigravityProfileAuthenticated(profile, runtime)).toBe(true);
+  }, 60_000);
+
   /** Holds the first `held` request until the test lets it go, then refuses the account, and marks `switchedAgain` when
    * a model switch comes after that refusal; the lookup finds both models otherwise. */
   function refusesWhenReleased(directory: string, held: "session/new" | "session/set_config_option") {
