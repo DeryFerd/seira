@@ -11,6 +11,20 @@ export type ReleaseNotesView = { version: string; from: string | null; items: Re
 
 /** Newest version first, and the most important item of a version first: the popup shows six. A version with no entry shows no popup. */
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  { version: "0.1.231", items: [
+    { id: "codexImageTurn", icon: Bug, kind: "fixed" },
+    { id: "codexSavedResets", icon: RefreshCw, kind: "new" },
+    { id: "imageZoom", icon: ImagePlus, kind: "new" },
+    { id: "oneReplyAction", icon: MessagesSquare, kind: "improved" },
+    { id: "groupTagAsk", icon: Users, kind: "improved" },
+    { id: "groupMentionSkips", icon: AtSign, kind: "improved" },
+    { id: "remoteOnlyQuiet", icon: EyeOff, kind: "improved" },
+    { id: "linkedServerWork", icon: Server, kind: "new" },
+    { id: "mcpBoxFolder", icon: Plug, kind: "improved" },
+    { id: "threadUnreadSnooze", icon: Mail, kind: "improved" },
+    { id: "activityKeys", icon: Keyboard, kind: "improved" },
+    { id: "linkedAgentBots", icon: Bot, kind: "new" },
+  ] },
   { version: "0.1.230", items: [
     { id: "continueAfterLimit", icon: Timer, kind: "new" },
     { id: "backupOutage", icon: LifeBuoy, kind: "new" },

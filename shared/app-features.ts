@@ -55,7 +55,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Activity in Panel",
     place: "Panel mode: Activity at the top of pane 1",
     does: "Pane 2 lists the threads waiting on you or failed in every bot and room, newest first, then Recently opened. A row, or a thread picked with Ctrl or Cmd + K, selects its bot or room in pane 1, lists its threads in pane 2 and opens it.",
-    releaseNotes: ["panelActivity"],
+    releaseNotes: ["panelActivity", "activityKeys"],
   },
   {
     id: "panel-side-pane",
@@ -75,7 +75,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Thread actions in Panel",
     place: "Panel view, the thread list next to the sidebar: a thread's ••• button or right-click, its pin and archive buttons, and Sort and Select under Search threads",
     does: "Rename, pin, mark read or unread, snooze, archive, move to a folder (bots) or delete a thread; sort or select several. Delete asks first and offers Archive instead. Archive and snooze offer Undo (Ctrl/Cmd + Z).",
-    releaseNotes: ["panelThreadActions"],
+    releaseNotes: ["panelThreadActions", "threadUnreadSnooze"],
   },
   {
     id: "panel-thread-keys",
@@ -130,7 +130,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Hide This computer",
     place: "Settings → Updates & help → Your computers (desktop app, Advanced or Panel)",
     does: "A switch, Use this app only for my servers, hides This computer from the places list, Server menus, Glance, notifications and My Cloud's bot lists. From the next launch only the saved server opens. Show This computer again undoes it.",
-    releaseNotes: ["hideThisComputer"],
+    releaseNotes: ["hideThisComputer", "remoteOnlyQuiet"],
   },
   {
     id: "bring-bots-back",
@@ -206,7 +206,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     place: "the chat box: type @",
     does: "Lists bots, apps and MCP servers this bot can use, teammates, and @devs. In a room, @room or @all tags every bot, @Operations a department; over five bots, it asks first. A notice names skipped bots. In a direct chat, tag an app to use it.",
     mentionRows: ["agent", "app", "mcp", "person", "team", "channel", "devs"],
-    releaseNotes: ["appsInChat", "departmentMention"],
+    releaseNotes: ["appsInChat", "departmentMention", "groupMentionSkips", "groupTagAsk"],
   },
   {
     id: "emoji-menu",
@@ -271,7 +271,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     place: "Settings → People → Linked servers and Linked agents, for an admin of a self-hosted server (docs/linked-servers.md)",
     does: "Admins link Seira servers with a one-time API invite and see their names and states. In Settings they manage A2A agents, tokens and allowed bots. Bots hand off work up to the link's approval limit. Settings → Data → Activity lists each one.",
     tools: ["coordinate_bots"],
-    releaseNotes: ["linkedAgents", "linkedServersList"],
+    releaseNotes: ["linkedAgents", "linkedServersList", "linkedAgentBots", "linkedServerWork"],
   },
   {
     id: "a2a-agents",
@@ -306,7 +306,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Replies to a group chat message",
     place: "A group chat: the replies pill under a message, or Reply in thread beside any message (point at it or right-click it)",
     does: "Opens a pane with the message on top, its replies and a reply box. Replies stay out of the group chat unless Also send to group chat is ticked; that copy links back. It is the only reply action in a group chat.",
-    releaseNotes: ["roomThreadReply"],
+    releaseNotes: ["roomThreadReply", "oneReplyAction"],
   },
   {
     id: "room-thread-summaries",
@@ -336,7 +336,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     place: "Apps → MCP servers",
     does: "Tool servers the person adds to give bots more abilities. They are separate from Connected apps such as Gmail, which the person signs in to. Tag one with @ in a direct chat.",
     tools: ["mcp_server"],
-    releaseNotes: ["antigravityMcp", "windowsMcpSpace"],
+    releaseNotes: ["antigravityMcp", "windowsMcpSpace", "mcpBoxFolder"],
   },
   {
     id: "connected-apps",
@@ -409,7 +409,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "AI engines",
     place: "Settings → AI → Providers. To add a key, search Settings for its name, such as Mistral API key.",
     does: "The AIs that bots use, by plan or by key. Each Claude account is its own AI and keeps its own approvals. To share work across several of them, use the AI pool.",
-    releaseNotes: ["claudeAccounts", "flatpakEngine", "aiSettings", "providerMenu", "providerInUse", "moveHideTarget", "freeAiFirst", "antigravitySignedIn", "antigravitySignInAgain", "antigravityCli", "opencodeSecurity", "antigravityStays", "chatgptPlanSteady"],
+    releaseNotes: ["claudeAccounts", "flatpakEngine", "aiSettings", "providerMenu", "providerInUse", "moveHideTarget", "freeAiFirst", "antigravitySignedIn", "antigravitySignInAgain", "antigravityCli", "opencodeSecurity", "antigravityStays", "chatgptPlanSteady", "codexImageTurn"],
   },
   {
     id: "glm-coding-plan",
@@ -444,6 +444,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Use a saved Codex reset",
     place: "the usage card of a bot on Codex; the stopped message in the chat; Settings → AI → When a limit is reached",
     does: "At a Codex limit, the owner uses a reset saved for the account and the stopped chat carries on. Bots do it by themselves only if the owner allows it in Settings, off by default; a bot can't turn that on. Claude resets stay on claude.ai.",
+    releaseNotes: ["codexSavedResets"],
   },
   {
     id: "models",
@@ -451,7 +452,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     place: "the model choice of a bot; Settings → AI; the usage ring at the bottom of the sidebar",
     does: "A bot runs on one engine and model. A bot can read the model choices and each account's usage limits, and can ask to switch its model. A ring in the sidebar shows how much of the plan is left; its card shows saved Codex resets.",
     tools: ["list_models", "propose_model", "usage_limits"],
-    releaseNotes: ["usageRing", "modelForAllBots", "laterBackups", "modelMenuPosition", "newThreadModel", "apiKeyUsage", "backupOutage", "backupList", "defaultModelTrash"],
+    releaseNotes: ["usageRing", "modelForAllBots", "laterBackups", "modelMenuPosition", "newThreadModel", "apiKeyUsage", "backupOutage", "backupList", "defaultModelTrash", "codexSavedResets"],
   },
   {
     id: "spending",
@@ -544,12 +545,14 @@ export const APP_FEATURES: readonly AppFeature[] = [
     name: "Image viewer zoom and pan",
     place: "Click an attached or inline image in a chat to open the viewer",
     does: "Zoom with touchpad/touch pinch, Ctrl/Cmd + scroll, header buttons, or +, - and 0 keys. Double-click toggles fit and actual size. Drag or scroll to pan when zoomed in; changing images or retrying resets to fit.",
+    releaseNotes: ["imageZoom"],
   },
   {
     id: "mention-group-chips",
     name: "Group mention count chips",
     place: "Group chat composer and sent messages when tagging @room, @all, @everyone, or @<Department>",
     does: "Shows a chip with the number of members a group mention reaches. Hovering or focusing the chip lists each member.",
+    releaseNotes: ["groupMentionSkips"],
   },
   {
     id: "files",
