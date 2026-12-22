@@ -1,10 +1,11 @@
 // fill_login for one turn: filled by the server as one browser action, answered with a status in words, never a value.
+import { loginSite } from "../../shared/logins.ts";
 import type { Surface } from "../../shared/wire.ts";
 import type { BotLogins } from "../bot-logins.ts";
 import { productName } from "../brand.ts";
 import { BROWSER_CONTROL_REFUSAL } from "../browser-runtime.ts";
 import type { StepContext } from "../browser-steps.ts";
-import { CODE_FROM_INBOX, fillLogin, type FillLoginDeps, type FillLoginOutcome } from "../login-fill.ts";
+import { CODE_FROM_INBOX, fillLogin, type FillCandidate, type FillLoginDeps, type FillLoginOutcome } from "../login-fill.ts";
 import { redactSecretsInText } from "../redact.ts";
 import type { BotRecord } from "../store.ts";
 import { surfaceLabel } from "../surface.ts";
@@ -16,6 +17,10 @@ type Answer = { ok: boolean; text: string };
 
 export interface FillLoginTurnDeps {
   place(bot: BotRecord, threadId: string): Surface | null;
+  /** The session of the built-in browser this turn has, also beside a computer. */
+  browserInTurn(bot: BotRecord, threadId: string): string | null;
+  /** A sign-in card for one of these sites goes to that browser for the rest of the turn. */
+  signInHere(bot: BotRecord, threadId: string, sites: string[]): void;
   current(bot: BotRecord, threadId: string): BotRecord;
   builtInBrowserOn(): boolean;
   /** The bot's own browser can be this conversation's place on its next turn. */
@@ -76,7 +81,9 @@ export function createFillLoginTurn(deps: FillLoginTurnDeps) {
     const threadId = capability.threadId;
     const place = deps.place(bot, threadId);
     const email = typeof rawEmail === "string" && rawEmail.trim() ? rawEmail.trim().slice(0, 320) : undefined;
-    if (place !== "browser") return elsewhere(bot, capability, place, email !== undefined);
+    const mounted = deps.browserInTurn(bot, threadId);
+    if (place !== "browser" && !mounted) return elsewhere(bot, capability, place, email !== undefined);
+    const beside = place && place !== "browser" ? ` This is about your own browser, the one your browser tools drive, not ${surfaceLabel(place)}.` : "";
     const current = deps.current(bot, threadId);
     if (current.browser === false || current.computer === "off" || !deps.builtInBrowserOn()) {
       return { ok: false, text: "The built-in browser is off for you here, so fill_login has nothing to fill. Call request_sign_in instead." };
@@ -84,16 +91,20 @@ export function createFillLoginTurn(deps: FillLoginTurnDeps) {
     const browser = await deps.target(current, threadId);
     if (!browser) return { ok: false, text: "The browser is not available on this computer right now. Call request_sign_in instead." };
     const { session, spec, env } = browser;
+    if (mounted && session !== mounted) {
+      return { ok: false, text: "Your browser profile changed during this turn, so nothing was filled. End this turn: your next one has the new browser." };
+    }
     if (!deps.claim(capability, `browser:${session}`)) {
       return { ok: false, text: "Another conversation is using this browser. Wait until it finishes, then call fill_login again." };
     }
     const username = typeof rawUsername === "string" ? rawUsername.slice(0, 512) : undefined;
+    let usable: FillCandidate[] = [];
     try {
       const outcome = await deps.withSecretInput(session, spec, () => fillLogin({
         username,
         ...(email ? { email } : {}),
         submit: rawSubmit !== false,
-        candidates: (host) => deps.logins.candidates(bot.id, host),
+        candidates: async (host) => (usable = await deps.logins.candidates(bot.id, host)),
         available: async () => deps.logins.sitesFor(bot.id),
         trouble: deps.onePasswordTrouble,
       }, {
@@ -102,9 +113,14 @@ export function createFillLoginTurn(deps: FillLoginTurnDeps) {
         turnActive: () => deps.turnActive?.(capability) !== false,
         ...(deps.mailCodes ? { emailCode: (ask) => deps.mailCodes!.find(current, capability, ask, () => deps.turnActive?.(capability) !== false) } : {}),
       }), deps.stepContext(current, capability));
+      if (outcome.host) {
+        // A login saved for example.com can fill on another host, its sign-in page: a card for either means this page.
+        const filled = usable.find((login) => login.id === outcome.loginId);
+        deps.signInHere(bot, threadId, [loginSite(outcome.host), ...(filled ? [filled.site, ...filled.hosts.map(loginSite)] : [])]);
+      }
       if (outcome.ok && outcome.loginId) deps.logins.markUsed(outcome.loginId);
       if (outcome.wantsMailbox && deps.mailCodes) return await connectMailbox(current, capability, outcome);
-      return { ok: outcome.ok, text: outcome.text };
+      return { ok: outcome.ok, text: outcome.ok ? outcome.text : outcome.text + beside };
     } catch (error) {
       if (error instanceof Error && error.message === BROWSER_CONTROL_REFUSAL) {
         return { ok: false, text: "The person is using this browser right now. Wait for them to hand it back, then call fill_login again." };
