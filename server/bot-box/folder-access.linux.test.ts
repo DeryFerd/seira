@@ -144,7 +144,7 @@ describe.skipIf(desktop.box !== "bwrap")(`only the bots limited to chosen folder
     keepChatsOutOfCodexHistory(env, "codex", dataDir, false, []);
     const codexHome = env.CODEX_HOME!;
     const script = `cat "$CODEX_HOME/auth.json"; echo refreshed > "$CODEX_HOME/auth.json"; mkdir -p "$CODEX_HOME/sessions"; ${write(join(codexHome, "sessions", "s.jsonl"))}; cat "${sibling}" "${join(dataDir, "config.json")}" 2>&1`;
-    const wrapped = box.wrap({ command: "/bin/sh", args: ["-c", script], cwd: project, conversationBot: "bot-1", threadId: "thread-1", env, codexHome })!;
+    const wrapped = box.wrap({ command: "/bin/sh", args: ["-c", script], cwd: project, conversationBot: "bot-1", threadId: "thread-1", env, instanceHome: codexHome })!;
     const out = await new Promise<string>((resolve) => {
       const child = spawn(wrapped.command, wrapped.args, { env: wrapped.env, stdio: ["ignore", "pipe", "pipe", ...wrapped.extraFds] });
       for (const fd of wrapped.extraFds) try { closeSync(fd); } catch {}
@@ -160,6 +160,22 @@ describe.skipIf(desktop.box !== "bwrap")(`only the bots limited to chosen folder
     expect(readFileSync(login, "utf8"), "a refreshed login reaches the person's own file").toBe("refreshed\n");
     expect(existsSync(join(codexHome, "sessions", "s.jsonl")), "the chat is kept for the next turn").toBe(true);
     expect(readlinkSync(join(codexHome, "auth.json"))).toBe(login);
+  }, 60_000);
+
+  it("gives the program loader's variables to the command in the box, never to bubblewrap itself", async () => {
+    const env = { ...DESKTOP_ENV, HOME: home, LD_LIBRARY_PATH: "/tool/lib", GLIBC_TUNABLES: "glibc.malloc.check=0" };
+    const wrapped = box.wrap({ command: "/bin/sh", args: ["-c", 'echo "in the box: $LD_LIBRARY_PATH"'], cwd: project, conversationBot: "bot-1", threadId: "thread-1", env, allowEnv: ["LD_LIBRARY_PATH", "GLIBC_TUNABLES"] })!;
+    expect(wrapped.env).not.toHaveProperty("LD_LIBRARY_PATH");
+    expect(wrapped.env).not.toHaveProperty("GLIBC_TUNABLES");
+    const out = await new Promise<string>((resolve) => {
+      const child = spawn(wrapped.command, wrapped.args, { env: wrapped.env, stdio: ["ignore", "pipe", "pipe", ...wrapped.extraFds] });
+      for (const fd of wrapped.extraFds) try { closeSync(fd); } catch {}
+      let text = "";
+      child.stdout?.on("data", (chunk) => { text += chunk; });
+      child.stderr?.on("data", (chunk) => { text += chunk; });
+      child.once("exit", () => { wrapped.release(); resolve(text); });
+    });
+    expect(out).toContain("in the box: /tool/lib");
   }, 60_000);
 
   it("leaves a bot that is not limited, and a spawn of no bot, unboxed (AC-03)", () => {

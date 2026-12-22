@@ -17,11 +17,11 @@
 // while a Windows unpack is still growing.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { DATA_DIR, PROVIDER_CREDENTIAL_ENV, stripEnvNames, stripWorkspaceCredentialEnv } from "../config.ts";
 import { writeFileAtomic } from "../atomic.ts";
@@ -225,6 +225,12 @@ export function antigravityTokenPath(instanceId: string, baseDir = DATA_DIR, cli
 /** Signing out forgets only this account's stored Google sign-in; its profile stays for the next sign-in. */
 export async function removeAntigravitySignIn(instanceId: string, baseDir = DATA_DIR, cli = false): Promise<void> {
   const tokenPath = antigravityTokenPath(instanceId, baseDir, cli);
+  // Security: a link a bot left in the profile goes itself; the sign-out never follows it to another folder's file.
+  const folder = dirname(tokenPath);
+  if ((await lstat(folder).catch(() => null))?.isSymbolicLink()) {
+    await rm(folder);
+    await mkdir(folder, { mode: 0o700 });
+  }
   if (!signOutAntigravity(tokenPath)) throw new AntigravitySignOutNotSaved();
 }
 
@@ -263,16 +269,23 @@ export async function prepareAntigravityProfile(input: {
   const skillsDirectory = join(directory, "seira-skills");
   await mkdir(skillsDirectory, { recursive: true, mode: 0o700 });
   if (!(await lstat(skillsDirectory)).isDirectory()) throw new Error("Antigravity staging path must be a real directory.");
-  if (process.platform !== "win32") {
-    const { chmod } = await import("node:fs/promises");
-    await chmod(directory, 0o700);
-    await chmod(acpDirectory, 0o700);
-  }
-  if (!cli) writeFileAtomic(
-    join(acpDirectory, "settings.json"),
+  const writeSettings = (folder: string) => writeFileAtomic(
+    join(folder, "settings.json"),
     `${JSON.stringify({ auth: { type: "oauth-personal" } })}\n`,
     { mode: 0o600 },
   );
+  // Security: a bot in the box can write the profile, also while this runs, so a link there must not lead the server
+  // elsewhere. On Linux, where the box is, the settings go through the open folder itself, whatever its name now is.
+  for (const path of [directory, acpDirectory]) {
+    if (!(await lstat(path)).isDirectory()) throw new Error("The Antigravity profile must be a real directory.");
+    if (process.platform === "win32") continue;
+    const folder = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      await folder.chmod(0o700);
+      if (!cli && path === acpDirectory) writeSettings(process.platform === "linux" ? `/proc/self/fd/${folder.fd}` : path);
+    } finally { await folder.close(); }
+  }
+  if (!cli && process.platform === "win32") writeSettings(acpDirectory);
 
   const executable = process.platform === "win32" ? ownNode().replaceAll("\\", "/") : ownNode();
   if (/\r|\n|\0|%s/u.test(executable) || executable.includes(delimiter)) {
@@ -353,7 +366,7 @@ export class AntigravityAcpClient {
     this.child = spawnCli(
       runtime.executablePath,
       antigravityRuntimeArgs(runtime),
-      { cwd, env: profile.environment, stdio: ["pipe", "pipe", "pipe"], box: { ro: [join(profile.directory, "seira-skills")], ...(relay ? { relay: relay.socketPath } : {}) } },
+      { cwd, env: profile.environment, stdio: ["pipe", "pipe", "pipe"], box: { instanceHome: profile.directory, ro: [join(profile.directory, "seira-skills")], ...(relay ? { relay: relay.socketPath } : {}) } },
       "bot",
     );
     this.child.stdout!.setEncoding("utf8");
