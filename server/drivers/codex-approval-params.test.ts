@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { namedApprovalParams, withFolderGrants } from "./codex-approval-params.ts";
+import { namedApprovalParams, withFolderGrants, withResolvedSandbox } from "./codex-approval-params.ts";
 
 const grants = [{ path: "/data/ro", write: false }, { path: "/data/rw", write: true }, { path: "/data/rw2", write: true }];
 
@@ -41,5 +41,33 @@ describe("a limited full turn", () => {
     const base = namedApprovalParams("full", { limited: true, grants: [] });
     const resolved = { ...base, turn: { ...base.turn, sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: [] } } };
     expect((withFolderGrants(resolved, { limited: true, grants: [] }, "/work").turn.sandboxPolicy as any).networkAccess).toBe(true);
+  });
+});
+
+describe("a turn in the bot box", () => {
+  it("leaves Codex's own sandbox off, and asks before every command unless the bot has Full access", () => {
+    for (const [mode, reviewer] of [["ask", "user"], ["edits", "user"], ["auto", "auto_review"]] as const) {
+      for (const folders of [undefined, { limited: true, grants }]) {
+        const params = namedApprovalParams(mode, folders, true);
+        expect(params.thread, mode).toEqual({ approvalPolicy: "untrusted", approvalsReviewer: reviewer, sandbox: "danger-full-access" });
+        expect(withFolderGrants(params, folders, "/work").turn, mode).toEqual({ approvalPolicy: "untrusted", approvalsReviewer: reviewer, sandboxPolicy: { type: "dangerFullAccess" } });
+      }
+    }
+    expect(namedApprovalParams("full", { limited: true, grants }, true)).toEqual(namedApprovalParams("full"));
+  });
+
+  it("does not start when Codex resolved another approval policy with its sandbox off", () => {
+    const session = (approvalPolicy?: string) => ({ approvalPolicy, sandbox: { type: "dangerFullAccess" } });
+    for (const mode of ["ask", "auto"] as const) {
+      const params = namedApprovalParams(mode, undefined, true);
+      for (const other of ["on-request", "never", undefined]) expect(() => withResolvedSandbox(params, session(other)), `${mode} ${other}`).toThrow("replaced the approval setting");
+      expect(withResolvedSandbox(params, session("untrusted")).turn).toMatchObject({ approvalPolicy: "untrusted" });
+    }
+    expect(withResolvedSandbox(namedApprovalParams("full", undefined, true), session("never")).turn).toMatchObject({ approvalPolicy: "never" });
+  });
+
+  it("changes nothing for a turn outside the box", () => {
+    for (const mode of ["ask", "auto", "full"] as const) expect(namedApprovalParams(mode, { limited: true, grants }, false)).toEqual(namedApprovalParams(mode, { limited: true, grants }));
+    expect(namedApprovalParams("ask", undefined, false).turn).toMatchObject({ approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" } });
   });
 });

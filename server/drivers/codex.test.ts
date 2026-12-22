@@ -1095,6 +1095,48 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`)
       expect(policy.writableRoots).toEqual([folders.grants[1].path]);
     });
 
+    it("goes by the process it started: in the bot box Ask asks before every command with Codex's own sandbox off, else nothing changes", async () => {
+      const turnStart = async (boxed: boolean, approvalMode: "ask" | "full") => {
+        const inBox = vi.spyOn(procs, "runsInBotBox").mockReturnValue(boxed);
+        await create({ mode: "resume" });
+        const dump = join(scratch, `boxed-${boxed}-${approvalMode}.json`);
+        process.env.FAKE_CODEX_DUMP = dump;
+        await instance.adapter.sendTurn({ threadId: "t-boxed", text: "continue", approvalMode, folders });
+        await recorder.until((event) => event.type === "turn.completed");
+        inBox.mockRestore();
+        const calls = JSON.parse(readFileSync(dump, "utf8")).calls as Array<{ method: string; params: Record<string, any> }>;
+        return calls.find((call) => call.method === "turn/start")!.params;
+      };
+      expect(await turnStart(true, "ask")).toMatchObject({ approvalPolicy: "untrusted", sandboxPolicy: { type: "dangerFullAccess" } });
+      expect(await turnStart(true, "full")).toMatchObject({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
+      expect(await turnStart(false, "ask")).toMatchObject({ approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" } });
+      expect(await turnStart(false, "full")).toMatchObject({ approvalPolicy: "never", sandboxPolicy: { type: "workspaceWrite" } });
+    });
+
+    it("says that Codex's reviewer is inactive for Approve for me in the bot box, and only there", async () => {
+      for (const [boxed, approvalMode, notice] of [[true, "auto", "inactive"], [true, "ask", undefined], [false, "auto", undefined]] as const) {
+        const inBox = vi.spyOn(procs, "runsInBotBox").mockReturnValue(boxed);
+        await create({ mode: "approval" });
+        await instance.adapter.sendTurn({ threadId: "t-boxed-review", text: "go", approvalMode });
+        const opened = await recorder.until((event) => event.type === "request.opened") as { nativeReview?: string };
+        expect(opened.nativeReview, `${boxed} ${approvalMode}`).toBe(notice);
+        await instance.dispose();
+        inBox.mockRestore();
+      }
+    });
+
+    it("sends no prompt when a managed policy replaced the approvals of a turn in the bot box", async () => {
+      vi.spyOn(procs, "runsInBotBox").mockReturnValue(true);
+      vi.stubEnv("FAKE_CODEX_RESOLVED_APPROVAL", "on-request");
+      await create({ mode: "resume" });
+      const dump = join(scratch, "boxed-managed.json");
+      process.env.FAKE_CODEX_DUMP = dump;
+      await instance.adapter.sendTurn({ threadId: "t-boxed-managed", text: "go", approvalMode: "ask" });
+      await recorder.until((event) => event.type === "turn.completed");
+      expect(recorder.events.at(-1)).toMatchObject({ ok: false });
+      expect(JSON.parse(readFileSync(dump, "utf8")).calls.map((call: { method: string }) => call.method)).not.toContain("turn/start");
+    });
+
     it("leaves full access as it was when the turn is not limited", async () => {
       expect(await turnPolicy("full", { folders: { ...folders, limited: false } })).toEqual({ type: "dangerFullAccess" });
       expect(await turnPolicy("full", {})).toEqual({ type: "dangerFullAccess" });

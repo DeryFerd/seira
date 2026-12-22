@@ -45,11 +45,43 @@ With **Only chosen folders** on, `HOME` is an empty private folder (`tmpfs`). Th
 - the working folder, the bot's own folder and the chosen folders;
 - for a Codex turn on the person's own sign-in or a ChatGPT plan, the one Codex home in the data folder that Seira made
   for that instance, read-write (`BoxRequest.codexHome`). Its links lead to `~/.codex`. Seira names this folder itself,
-  and a custom MCP server's `CODEX_HOME` never reaches Codex's own environment. Other instances' homes stay hidden.
+  and a custom MCP server's `CODEX_HOME` never reaches Codex's own environment. Other instances' homes stay
+  hidden, except as listed [below](#what-it-does-not-do-yet).
 
 Each entry is checked with `lstat` and its real path. A symbolic link that leaves `HOME` is not put back. An environment
 path inside `HOME`, or one that holds `HOME`, is dropped. The command line of an MCP server that someone configured
 gives a limited box no path its folders do not give. A change of a bot's folders gives it a new box on its next turn.
+
+## Codex in the box
+
+Codex starts bubblewrap for each command in its `workspace-write` and `read-only` sandboxes. The box's seccomp filter
+refuses the mounts that needs, so each command would fail. For a process that runs in the box, Seira turns Codex's own
+sandbox off, and the box is the sandbox:
+
+| Level | Codex settings in the box |
+|---|---|
+| Ask | `untrusted` approvals: Codex asks before a command or a file change, also for a command that only reads |
+| Approve for me | The same as Ask. Codex's automatic reviewer does not review these requests (codex-cli 0.179.0), so the person answers them, and the chat says so once |
+| Full access | `never` approvals. The box alone limits files and network, also with **Only chosen folders** |
+| Custom | Your own settings, unchanged. With `workspace-write` or `read-only`, commands fail and a file change asks to run without the sandbox; pick another level |
+
+The decision follows the process Seira started, not the bot's setting. Outside the box nothing changes. With
+Codex's own sandbox off, a turn or call that must ask does not start when Codex answers with another approval policy, as
+a managed policy can cause.
+
+These do not ask at Ask:
+
+- a command that an `allow` rule covers, in `~/.codex/rules` or in the `.codex/rules` of a trusted project. The box can
+  write `~/.codex`, so a command that ran can add such a rule for later turns of every bot that shares it;
+- text sent to a process that an approved command started and left running;
+- an MCP tool that its server marks as read-only, or a server that your `config.toml` approves.
+
+Codex's own sandbox is narrower than the box. Without it, a command that runs, by your approval or at Full access:
+
+- has the network through the egress gate, where Codex's sandbox has none at Ask;
+- can write every folder the box has read-write: also the engines' sign-in folders and the bot's own folder;
+- can write `.git` and `.codex` in the working folder and in Can change folders. A git hook or a Codex setting left
+  there runs outside the box when you use that folder yourself.
 
 ## The two gates
 
@@ -147,6 +179,8 @@ On a Linux computer (scope `limited`) these stay open:
   the box. An engine home per bot closes this; it is not built.
 - **Codex chats.** All bots on one Codex instance share its Codex home, so a limited bot can read and change the Codex
   chats of the other bots on that instance. A home per bot closes this too.
+- **A data folder outside `HOME`.** An environment path below it, other than one a custom MCP server names in
+  `CODEX_HOME`, is still bound read-write, so it can show another instance's folder.
 - **The bots' browser** runs outside the box. It does not read local files, except uploads.
 - **Turns with no tools**, such as keep-warm pings and compaction, run outside the box.
 - **A fake-IP proxy** (a TUN proxy that answers every name with an address in `198.18.0.0/15`) hides the real
