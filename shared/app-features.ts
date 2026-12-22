@@ -540,6 +540,12 @@ export const APP_FEATURES: readonly AppFeature[] = [
     does: "Zoom with touchpad/touch pinch, Ctrl/Cmd + scroll, header buttons, or +, - and 0 keys. Double-click toggles fit and actual size. Drag or scroll to pan when zoomed in; changing images or retrying resets to fit.",
   },
   {
+    id: "mention-group-chips",
+    name: "Group mention count chips",
+    place: "Group chat composer and sent messages when tagging @room, @all, @everyone, or @<Department>",
+    does: "Shows a chip with the number of members a group mention reaches. Hovering or focusing the chip lists each member.",
+  },
+  {
     id: "files",
     name: "Files",
     place: "Files in the sidebar",
