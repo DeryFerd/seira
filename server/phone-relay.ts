@@ -313,8 +313,11 @@ export function startPhoneRelay(options: PhoneRelayOptions): PhoneRelay | null {
       relay?.stop();
       relay = null;
     }
+    const before = JSON.stringify(descriptor());
     e2e.setRelay(grant && hostId ? { hostId, nodes: grant.nodes } : null);
     if (!grant || !hostId) return;
+    // The relay keeps the sessions of a host that went away, so a link with an open one still hears of the new host in it.
+    if (JSON.stringify(descriptor()) !== before) options.links?.moved();
     if (relay) return relay.setToken(grant.token, grant.nodes);
     relay = new RelayClient({
       nodes: grant.nodes,
@@ -353,7 +356,7 @@ export function startPhoneRelay(options: PhoneRelayOptions): PhoneRelay | null {
     if (peer.kind === "guest") {
       const links = options.links;
       if (!links) return reply(res, 404, { error: "not found" });
-      return void links.serve(peer.id, req, res).catch(() => {
+      return void links.serve(peer.id, req, res, peer.key).catch(() => {
         if (!res.headersSent) reply(res, 500, { error: "request failed" });
         else res.destroy();
       });
@@ -416,6 +419,10 @@ export function startPhoneRelay(options: PhoneRelayOptions): PhoneRelay | null {
         e2e.removeGuest(id, ADMISSION_SETTLE_MS);
         relay?.refreshAdmission();
       }, ADMISSION_SETTLE_MS).unref();
+    },
+    outdated: (id, keys) => {
+      e2e.closeGuests((one, key) => one === id && key !== undefined && !keys.includes(key));
+      setTimeout(() => relay?.refreshAdmission(), ADMISSION_SETTLE_MS).unref();
     },
     dropped: () => void setTimeout(() => {
       const identity = e2e.relay;

@@ -108,9 +108,12 @@ inside it:
 | What | How | Effect on the link |
 |---|---|---|
 | Relay token | Every hour from the control plane, as for phones | None. Open sessions survive. |
-| Link token | The inviter makes a new token and sends it in the `sync` answer of a live session. The joiner stores it, then opens its next session with it. The inviter keeps the old `adm` in the set for at most 10 minutes or until the new one opens a session, whichever comes first. Every 90 days, and on an admin's request. One link at a time, and only while the relay's admission set has room for one more value; see below. | None for the person. A joiner that is offline through the whole window must be linked again. |
-| `h` and `r` (account change, new nodes) | The inviter sends its current `h` and `r` in the `sync` answer. The joiner keeps the last one that came inside a session. | None. A relay or a control plane cannot move a link, because these values never come from them. |
+| Link token | The inviter makes a new token and sends it in the `sync` answer of a live session. The joiner stores it, then opens its next session with it. The inviter keeps the old `adm` in the set for at most 10 minutes or until the new one opens a session, whichever comes first. A restart of the inviter begins the 10 minutes again. The answer goes only to a joiner whose version reads it. Every 90 days, and on an admin's request. One link at a time, and only while the relay's admission set has room for one more value; see below. | None for the person. A joiner that is offline through the whole window must be linked again. |
+| `h` and `r` (account change, new nodes) | The inviter sends its current `h` and `r` in the `sync` answer. The joiner keeps the last one that came inside a session. A joiner with no session when `h` changes does not hear of it. | None for a joiner with a session; another one must be linked again. A relay or a control plane cannot move a link, because these values never come from them. |
 | Transport key `k` | Never replaced on its own: phones and links pinned it. A key that may have leaked means a new key, and every phone and relay link pairs or links again. | The link must be made again. |
+
+A new credential goes to whoever holds a live session with the current one. It ends a copy that nobody uses during the
+change. It does not end one that is in use: the link of a credential that someone else may have is removed.
 
 **When the admission set is full.** The relay admits 32 values per host. The server fills them in this order: phones,
 links and invites with a live session, then the other links and invites. A new or replaced value therefore never takes

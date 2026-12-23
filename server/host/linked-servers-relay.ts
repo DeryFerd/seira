@@ -8,6 +8,7 @@
 //   FAILED_TRIES in TRIES_MS lock that link or invite out of the relay for LOCK_MS.
 // - The relay admits only the invites and links named here now, and those whose session is still open: a used, expired,
 //   ended, removed or locked one is not, and no key here opens a new session for it.
+// - While a link's credential is being replaced (linked-servers-renew.ts), both the old and the new one open its sessions.
 // - A removed link hears so inside its session. Nothing outside a session ends a link.
 // Open risk: a handshake that no key here opens is not counted, since nothing in it says which link it was for.
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -19,7 +20,7 @@ import { LEVEL_HEADER } from "../bot-link/protocol.ts";
 import { linkAdmission, linkPsk, type LinkSecret } from "../bot-link/relay-keys.ts";
 import { json } from "../harness/http.ts";
 import type { RouteContext } from "../routes/table.ts";
-import { inviteLive, type LinksFile } from "./linked-servers-store.ts";
+import { inviteLive, linkSecrets, type LinksFile } from "./linked-servers-store.ts";
 
 export const ACCEPT_PATH = "/api/linked-servers/accept";
 export const GUEST_PATHS = { sync: "/api/linked-servers/sync", file: "/api/linked-servers/file" } as const;
@@ -44,6 +45,8 @@ export interface LinkRelayHost {
   added(): void;
   /** One may be named no more: its sessions end once the answers in them have gone out, and the relay forgets it. */
   dropped(): void;
+  /** This guest's sessions that another secret than one of `keys` opened end now, and the relay forgets their values. */
+  outdated(guest: string, keys: readonly string[]): void;
   /** An admin removed this link: as `dropped`, and its joiner is told inside its sessions that the link is over. */
   removed(guest: string): void;
 }
@@ -55,8 +58,11 @@ export type EvictReason = "own" | "shared" | "room";
 /** What the host of the relay sessions needs from the linked servers. */
 export interface LinkGuests {
   named: E2EGuests;
-  serve(guest: string, req: IncomingMessage, res: ServerResponse): Promise<void>;
+  /** `key`: which of the guest's secrets opened the session, as `named` gave it. */
+  serve(guest: string, req: IncomingMessage, res: ServerResponse, key?: string): Promise<void>;
   attach(host: LinkRelayHost): void;
+  /** `descriptor()` answers something new: another relay host id or other nodes. */
+  moved(): void;
   /** One of this guest's open sessions was ended to make room. */
   evicted(guest: string, reason: EvictReason): void;
 }
@@ -102,35 +108,42 @@ export interface RelayGuestsDeps {
   accept(ctx: Request, peer: RelayPeer): Promise<void>;
   exchange(ctx: Request, peer: RelayPeer): Promise<void>;
   evicted(peer: RelayPeer, reason: EvictReason): void;
+  moved(): void;
   tooMany: string;
+  /** The answer in a session whose credential was replaced. */
+  replaced: string;
 }
 
-export function createRelayGuests({ file, now, live, accept, exchange, evicted, tooMany }: RelayGuestsDeps) {
+export function createRelayGuests({ file, now, live, accept, exchange, evicted, moved, tooMany, replaced }: RelayGuestsDeps) {
   let host: LinkRelayHost | null = null;
   const tries = new Map<string, { count: number; since: number; lockedUntil: number }>();
   const locked = (peer: RelayPeer) => (tries.get(guestId(peer))?.lockedUntil ?? 0) > now();
   const guest = (peer: RelayPeer, secretHash: string, keyId: Buffer, hostId: Buffer): E2EGuest => {
     const hash = Buffer.from(secretHash, "hex");
-    return { id: guestId(peer), psk: linkPsk(peer.kind, hash, keyId), admHash: admissionHash(linkAdmission(peer.kind, hash, hostId)), once: peer.kind === "invite" };
+    return { id: guestId(peer), psk: linkPsk(peer.kind, hash, keyId), admHash: admissionHash(linkAdmission(peer.kind, hash, hostId)), once: peer.kind === "invite", key: secretHash };
   };
   const relayed = () => file.links.filter((one) => one.role === "inviter" && one.relayed === true && live(one.id));
   const openInvites = () => file.invites.filter((one) => one.relay === true && inviteLive(one, now()));
 
   const guests: LinkGuests = {
     named: (keyId, hostId) => [
-      ...relayed().map((one) => ({ peer: { kind: "link", id: one.id } as const, hash: one.tokenHash! })),
+      ...relayed().flatMap((one) => linkSecrets(one).map((hash) => ({ peer: { kind: "link", id: one.id } as const, hash }))),
       ...openInvites().map((one) => ({ peer: { kind: "invite", id: one.hash } as const, hash: one.hash })),
     ].filter(({ peer }) => !locked(peer)).map(({ peer, hash }) => guest(peer, hash, keyId, hostId)),
-    async serve(id, req, res) {
+    async serve(id, req, res, key) {
       const peer = peerOf(id), path = peer && relayedPath(peer.kind, req.method, req.url);
       if (!peer || !path) { req.resume(); return json(res, 404, { error: "not found" }); }
       for (const name of Object.keys(req.headers)) if (!HEADERS.has(name)) delete req.headers[name];
       if (locked(peer)) { req.resume(); return json(res, 429, { error: tooMany }); }
+      // A session that a replaced credential opened can do nothing more, and its tries must not lock the link out.
+      const link = peer.kind === "link" && key !== undefined ? file.links.find((one) => one.id === peer.id) : undefined;
+      if (link && !linkSecrets(link).includes(key!)) { req.resume(); return json(res, 401, { error: replaced }); }
       const url = new URL(req.url!, "http://linked-server.invalid");
       const ctx: Request = { req, res, url, path, method: req.method! };
       return peer.kind === "invite" ? accept(ctx, peer) : exchange(ctx, peer);
     },
     attach(next) { host = next; },
+    moved,
     evicted(id, reason) { const peer = peerOf(id); if (peer) evicted(peer, reason); },
   };
 
@@ -157,5 +170,6 @@ export function createRelayGuests({ file, now, live, accept, exchange, evicted, 
     removed(peer: RelayPeer): void { tries.delete(guestId(peer)); host?.removed(guestId(peer)); },
     added(): void { host?.added(); },
     dropped(): void { host?.dropped(); },
+    outdated(id: string, keys: readonly string[]): void { host?.outdated(guestId({ kind: "link", id }), keys); },
   };
 }
