@@ -424,6 +424,11 @@ export function checkHomeEnv(env: unknown): Checked<Record<string, string>> {
   if (env.SEIRA_CLOUD_ROLE !== "home" && env.SEIRA_CLOUD_ROLE !== "team") return { ok: false, message: 'SEIRA_CLOUD_ROLE must be "home" or "team"' };
   if (!httpsOrigin(env.SEIRA_PUBLIC_URL as string)) return { ok: false, message: "SEIRA_PUBLIC_URL must be an https origin" };
   if (!httpsOrigin(env.SEIRA_CLOUD_ADMIN_URL as string)) return { ok: false, message: "SEIRA_CLOUD_ADMIN_URL must be an https origin" };
+  // Never point a customer-run server at a loopback or private Admin: a
+  // compromised Admin could redirect jobs, heartbeats and transfers to a local
+  // endpoint it controls (SSRF). checkTransferUrl already rejects private IPs
+  // for import-disk URLs; do the same here for the Admin URL.
+  if (isPrivateOrigin(env.SEIRA_CLOUD_ADMIN_URL as string)) return { ok: false, message: "SEIRA_CLOUD_ADMIN_URL must not point to a loopback or private address" };
   return { ok: true, value: Object.fromEntries(entries) as Record<string, string> };
 }
 
@@ -439,6 +444,20 @@ export function checkTransferUrl(value: unknown): Checked<string> {
 
 export function isLoopbackHost(hostname: string): boolean {
   return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+/** True for loopback and RFC1918 private addresses: never a reachable Admin endpoint. */
+export function isPrivateOrigin(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname;
+    const ipv4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(hostname);
+    return hostname === "localhost" || hostname === "[::1]"
+      || /^127(?:\.\d{1,3}){3}$/.test(hostname)
+      || /^\[f[cd][0-9a-f]{2}:/.test(hostname)
+      || Boolean(ipv4 && (Number(ipv4[1]) === 10 || (Number(ipv4[1]) === 172 && Number(ipv4[2]) >= 16 && Number(ipv4[2]) <= 31) || (Number(ipv4[1]) === 192 && Number(ipv4[2]) === 168)));
+  } catch {
+    return false;
+  }
 }
 
 /** A whole Admin → connector message: a job with a valid id, a known type and exactly that type's arguments. */

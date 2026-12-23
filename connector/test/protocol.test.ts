@@ -114,6 +114,17 @@ describe("the connector protocol", () => {
     }
   });
 
+  it("rejects SEIRA_CLOUD_ADMIN_URL pointing to a loopback or private address", () => {
+    const refused = (url: string) => checkHomeEnv({ ...env, SEIRA_CLOUD_ADMIN_URL: url }).ok;
+    expect(refused("https://127.0.0.1:9999")).toBe(false);
+    expect(refused("https://10.0.0.1")).toBe(false);
+    expect(refused("https://172.16.0.1")).toBe(false);
+    expect(refused("https://192.168.1.1")).toBe(false);
+    expect(refused("https://cloud.example.test")).toBe(true);
+    expect(refused("https://[::1]")).toBe(false);
+    expect(refused("https://[fc00::1]")).toBe(false);
+  });
+
   it("keeps an enrolment answer only when every field is the Admin's shape, and a code only as Seira shows it", () => {
     const key = generateKeyPair().publicKey;
     const good = { boxId: "box_1a2b3c4d5e6f", teamId: "3f9c2a4e-8b1d-4c6e-9a7f-2d5e8c1b0a93", adminKeys: { k1: key }, state: "pending" };
