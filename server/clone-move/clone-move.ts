@@ -31,6 +31,7 @@ const TEXT = {
   itself: "A server can't be cloned to itself.",
   movedOn: "This server was cloned on to another server. Undo that move first.",
   expired: "This move took too long and has ended.",
+  uncleaned: "An earlier clone to this server has ended, and what it copied isn't removed yet. Restart this server, then try again.",
 } as const;
 const refuse = (what: keyof typeof TEXT) => new PublicError(TEXT[what], 409);
 
@@ -114,6 +115,7 @@ export function createCloneMove({ dataDir, installation, now = Date.now, write =
     return target;
   };
   const partiesOf = ({ operation, source, target }: SourceRecord | TargetRecord) => ({ operation, source, target });
+  const placeOf = (source: SourceRecord) => ({ ...partiesOf(source), ...(source.address === undefined ? {} : { address: source.address }) });
   const other = (value: InstallationIdentity): InstallationIdentity => {
     const read = installationIdentity.safeParse(value);
     if (!read.success || !usableKey(read.data.key)) throw refuse("unproven");
@@ -201,19 +203,22 @@ export function createCloneMove({ dataDir, installation, now = Date.now, write =
 
     source: {
       state: (operation: string) => sourceOf(operation).state,
+      /** The last clone of this server, ended or not. */
+      current: (): Readonly<SourceRecord> | null => known()?.source ?? null,
       /** Takes the one pending clone this server may have, for one verified target. */
-      reserve(target: InstallationIdentity): { operation: string; source: InstallationIdentity } {
+      reserve(target: InstallationIdentity, address?: string): { operation: string; source: InstallationIdentity } {
         if (!targetRuns() || !["cancelled", "resumed", undefined].includes(kept().source?.state)) throw refuse("otherMove");
         const operation = randomUUID();
-        setSource({ operation, source: self(), target: other(target), state: "reserved" });
+        setSource({ operation, source: self(), target: other(target), state: "reserved", ...(address === undefined ? {} : { address }) });
         return { operation, source: self() };
       },
-      /** Ends a clone that never froze this server. A freeze ends only with `resume`. */
-      cancel(operation: string): void {
+      /** Ends a clone that never froze this server, and answers the signed word for the target that it may go. A freeze
+       * ends only with `resume`. */
+      cancel(operation: string): CloneMessage {
         const source = sourceOf(operation);
-        if (source.state === "cancelled") return;
-        if (source.state !== "reserved") throw refuse("over");
-        setSource({ ...partiesOf(source), state: "cancelled" });
+        if (source.state === "reserved") setSource({ ...placeOf(source), state: "cancelled" });
+        else if (source.state !== "cancelled") throw refuse("over");
+        return signed("cancel", partiesOf(source), null);
       },
       /** Stops this server for the clone and answers the signed confirmation that lets the target start. It needs the
        * target's `staged` message: a target that never staged could not prove later that it stopped. `busy` and
@@ -224,7 +229,7 @@ export function createCloneMove({ dataDir, installation, now = Date.now, write =
           if (!targetRuns()) throw refuse("over");
           if (!verifiedMessage("staged", partiesOf(source), staged)) throw refuse("unproven");
           if (running > 0 || busy() !== false) throw refuse("busy");
-          const frozen: SourceRecord = { ...partiesOf(source), state: "frozen", freeze: randomUUID(), automations: automations() };
+          const frozen: SourceRecord = { ...placeOf(source), state: "frozen", freeze: randomUUID(), automations: automations() };
           setSource(frozen);
           source = frozen;
         }
@@ -250,19 +255,22 @@ export function createCloneMove({ dataDir, installation, now = Date.now, write =
         const source = sourceOf(operation);
         if (source.state === "resumed") return;
         if (source.state !== "resuming") throw refuse("over");
-        setSource({ ...partiesOf(source), state: "resumed", freeze: source.freeze });
+        setSource({ ...placeOf(source), state: "resumed", freeze: source.freeze });
       },
     },
 
     target: {
       state: (operation: string) => targetOf(operation).state,
+      /** The last clone to this server, ended or not. */
+      current: (): Readonly<TargetRecord> | null => known()?.target ?? null,
       /** Holds this new server for one clone. It runs nothing from here until `commit`. */
       stage({ operation, source, expiresAt, busy }: { operation: string; source: InstallationIdentity; expiresAt: number; busy(): boolean }): CloneMessage {
         if (!["cancelled", undefined].includes(kept().source?.state) || !["expired", undefined].includes(kept().target?.state)) throw refuse("otherMove");
+        const past = kept().target;
+        if (past?.state === "expired" && !past.cleaned) throw refuse("uncleaned");
         freshId(operation);
         if (!Number.isSafeInteger(expiresAt) || expiresAt <= now() || expiresAt > now() + STAGE_MAX_MS) throw refuse("over");
         if (running > 0 || busy() !== false) throw refuse("busy");
-        const past = kept().target;
         const target: TargetRecord = { operation, source: other(source), target: self(), state: "staged", expiresAt };
         save({ ...kept(), target, ended: past ? [...kept().ended, partiesOf(past)] : kept().ended, used: withId(operation) });
         return signed("staged", partiesOf(target), null);
@@ -293,10 +301,15 @@ export function createCloneMove({ dataDir, installation, now = Date.now, write =
         if (target.state === "staged") setTarget({ ...partiesOf(target), state: "expired" });
         return target.state === "staged" || target.state === "expired";
       },
+      /** Ends a staged clone on the source's signed word that it gave the clone up. */
+      cancel(operation: string, given: unknown): void {
+        if (!verifiedMessage("cancel", partiesOf(targetOf(operation)), given)) throw refuse("unproven");
+        this.expire(operation);
+      },
       /** Stops this server for good on the source's signed request, and answers the proof once nothing runs. Deletes
        * nothing. A server that was itself cloned on refuses, because the newer copy may be the one that runs. */
       async revoke(operation: string, request: unknown, host: CloneDrain): Promise<CloneMessage> {
-        const past = kept().ended.find((one) => one.operation === operation);
+        const past = known()?.ended.find((one) => one.operation === operation);
         if (past) {
           const asked = verifiedMessage("undo", past, request);
           if (!asked) throw refuse("unproven");
