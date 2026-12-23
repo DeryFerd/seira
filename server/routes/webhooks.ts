@@ -1,6 +1,5 @@
 // The person's side of webhook automations. Deliveries land on a separate webhook-only loopback listener, so a relay never
 // exposes the rest of the control surface. Only the list is a client route; the rest, the address included, needs admin.
-import { randomUUID } from "node:crypto";
 
 import { startAttemptVisible, startVisible, type RoutineRunRef, type VisibleSet, type WorkflowBots } from "../bot-visibility.ts";
 import type { RequestAuth } from "../request-auth.ts";
@@ -40,9 +39,12 @@ export function createWebhookRoutes({ webhooks, ingress, visible, runOf, workflo
       const body = await readBody(req);
       const linkRefused = body && typeof body === "object" && !Array.isArray(body) && typeof body.workflowId === "string" ? workflowGate?.(auth, body, undefined) : null;
       if (linkRefused) return json(res, linkRefused.status, { error: linkRefused.error });
-      // Security: on a Team Cloud an admin may not see another person's own Seira; a webhook into it is answered
-      // exactly as one into a bot that does not exist.
-      if (body && typeof body === "object" && !Array.isArray(body) && !startVisible(body, visible(auth), workflowBots)) body.botId = randomUUID();
+      // Security: on a Team Cloud an admin may not see another person's own Seira; a webhook into it is rejected
+      // exactly as one into a bot that does not exist. Never substitute a random botId: that creates orphan webhooks
+      // that no one can see or delete.
+      if (body && typeof body === "object" && !Array.isArray(body) && !startVisible(body, visible(auth), workflowBots)) {
+        return json(res, 403, { error: "no such bot" });
+      }
       const created = webhooks.create(body);
       return json(res, 201, { webhook: created.webhook, ...withCredential(created.webhook, created.secret) });
     }

@@ -73,9 +73,10 @@ describe("a webhook's address for the person", () => {
     }
     expect(hidden.webhooks.list()).toEqual([expect.objectContaining({ id: theirs.webhook.id, name: "Hidden" })]);
     expect(hidden.webhooks.authorize(theirs.webhook.endpointId, theirs.secret)).toBe(true);
-    // Into a bot this viewer cannot see: answered as for a bot that does not exist, and nothing is made.
-    expect(await hidden.call("POST", "/api/webhooks", { name: "Into theirs", prompt: "", botId: "bot-hidden" })).toEqual(await hidden.call("POST", "/api/webhooks", { name: "Into theirs", prompt: "", botId: "gone-1" }));
-    expect(await hidden.call("POST", "/api/webhooks", { name: "Into theirs", prompt: "", botId: "bot-hidden" })).toEqual({ status: 400, body: { error: "That bot no longer exists" } });
+    // Into a bot this viewer cannot see: rejected with 403 as for a bot that does not exist, and nothing is made.
+    expect(await hidden.call("POST", "/api/webhooks", { name: "Into theirs", prompt: "", botId: "bot-hidden" })).toEqual({ status: 403, body: { error: "no such bot" } });
+    expect(await hidden.call("POST", "/api/webhooks", { name: "Into theirs", prompt: "", botId: "gone-1" })).toEqual({ status: 400, body: { error: "That bot no longer exists" } });
+    expect(await hidden.call("POST", "/api/webhooks", { name: "Into theirs", prompt: "", botId: "bot-hidden" })).toEqual({ status: 403, body: { error: "no such bot" } });
     expect(hidden.webhooks.list().map((hook) => hook.botId)).toEqual(["bot-hidden"]);
     expect((await hidden.call("POST", "/api/webhooks", { name: "Mine", prompt: "", botId: "bot-a" })).status).toBe(201);
 
