@@ -156,7 +156,7 @@ function profileFolder(environment: Record<string, unknown>): string {
   const text = (value: unknown) => (typeof value === "string" ? value : undefined);
   return userHome({ HOME: text(environment.HOME), USERPROFILE: text(environment.USERPROFILE) });
 }
-function assertLocalAuthOutsideSnapshot(dataDir: string): void {
+export function assertLocalAuthOutsideSnapshot(dataDir: string): void {
   const configPath = join(dataDir, "config.json");
   const config = existsSync(configPath) ? privateJson(configPath) : {};
   const instances = record(config) && record(config.instances) ? config.instances : {};
@@ -224,11 +224,10 @@ function countJsonArray(path: string, text?: string): number {
 
 /** The existing maintenance gate owns exclusivity until this worker has exited.
  * Keep synchronous file validation/fsync intact, but off the request thread. */
-export async function createWorkspaceBackup(dataDir: string, options: CreateWorkspaceBackupOptions): Promise<CreatedWorkspaceBackup> {
+export async function createWorkspaceBackup(dataDir: string, options: CreateWorkspaceBackupOptions, { jobId = randomUUID(), signal }: { jobId?: string; signal?: AbortSignal } = {}): Promise<CreatedWorkspaceBackup> {
   flushLaterSaves();
   const source = new URL("./workspace-backup.worker.ts", import.meta.url);
-  // Assign ownership before the worker can create staging, even if it crashes before reporting back.
-  const jobId = randomUUID();
+  // `jobId` is known before the worker can create staging, even if it crashes before reporting back.
   let worker: Worker | undefined;
   let completed = false;
   try {
@@ -244,6 +243,7 @@ export async function createWorkspaceBackup(dataDir: string, options: CreateWork
       });
       worker!.once("error", failed);
       worker!.once("exit", failed);
+      if (signal?.aborted) failed(); else signal?.addEventListener("abort", failed, { once: true });
     });
     completed = true;
     return result;
