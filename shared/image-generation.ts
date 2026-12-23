@@ -109,14 +109,17 @@ export function normalizeImageGenerationUrl(value: string): string {
   if (value.length > 2048 || url.username || url.password || url.search || url.hash) throw new Error(message);
   const host = url.hostname.toLowerCase();
   const ipv4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  const privateIpv4 = ipv4 && (Number(ipv4[1]) === 10 || (Number(ipv4[1]) === 172 && Number(ipv4[2]) >= 16 && Number(ipv4[2]) <= 31) || (Number(ipv4[1]) === 192 && Number(ipv4[2]) === 168));
   const local = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
     || host === "host.docker.internal" || host === "host.containers.internal"
     || host === "[::1]" || /^\[f[cd][0-9a-f]{2}:/.test(host)
-    || (ipv4 && (Number(ipv4[1]) === 127 || Number(ipv4[1]) === 10
-      || (Number(ipv4[1]) === 192 && Number(ipv4[2]) === 168)
-      || (Number(ipv4[1]) === 172 && Number(ipv4[2]) >= 16 && Number(ipv4[2]) <= 31)));
+    || (ipv4 && (Number(ipv4[1]) === 127 || privateIpv4));
   if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) throw new Error(message);
   if (ipv4 && (Number(ipv4[1]) === 0 || (Number(ipv4[1]) === 169 && Number(ipv4[2]) === 254))) throw new Error(message);
+  // Never send image requests to a private address, whatever the scheme: a private
+  // image API is reachable on the local network, but a remote attacker can point a
+  // victim at one to probe the local network (SSRF).
+  if (url.protocol === "https:" && privateIpv4) throw new Error(message);
   url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/images\/generations$/, "");
   return url.toString().replace(/\/+$/, "");
 }

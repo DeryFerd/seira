@@ -15,6 +15,7 @@ describe("avatar image endpoint", () => {
     "file:///etc/passwd", "http://router.example/v1", "https://user:secret@router.example/v1",
     "https://router.example/v1?key=secret", "https://router.example/v1#secret",
     "http://169.254.169.254/latest", "https://169.254.169.254/latest", "http://0.0.0.0/v1", "not a URL",
+    "https://10.0.0.1/v1", "https://172.16.0.1/v1", "https://192.168.1.1/v1",
   ])("rejects unsafe or secret-bearing URLs %s", (input) => {
     expect(() => normalizeImageGenerationUrl(input)).toThrow("API base URL");
   });
