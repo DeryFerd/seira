@@ -132,7 +132,7 @@ function settingsError(error: z.ZodError): Error {
   return new PublicError(field && issue.message.startsWith(String(issue.path[0])) ? issue.message : `${field || "the bot"} is not valid`);
 }
 
-export function resolveBotCreationDefaults(saved: NewBotDefaults | undefined, body: Record<string, unknown>) {
+export function resolveBotCreationDefaults(saved: NewBotDefaults | undefined, body: Record<string, unknown>, hostedWorkspace: boolean = false) {
   if (body.useDefaults !== undefined && typeof body.useDefaults !== "boolean") {
     throw new PublicError("useDefaults must be true or false", 400);
   }
@@ -144,10 +144,28 @@ export function resolveBotCreationDefaults(saved: NewBotDefaults | undefined, bo
   for (const key of ["name", "title", "description", "modelSelection", "section"] as const) {
     if (Object.hasOwn(body, key)) Object.assign(profile, { [key]: key === "section" && body[key] === null ? "" : body[key] });
   }
-  const resolved = botDefaultsProfileSchema.safeParse(profile);
+  // Downgrade privileged fields in hosted workspaces
+  const finalProfile = hostedWorkspace ? downgradeProfileForHostedWorkspace(profile) : profile;
+  const resolved = botDefaultsProfileSchema.safeParse(finalProfile);
   if (!resolved.success) throw Object.assign(settingsError(resolved.error), { status: 400 });
   if (!resolved.data.name?.trim()) delete resolved.data.name;
   return { ...template, profile: resolved.data };
+}
+
+/** Downgrade privileged bot profile fields when creating a bot in a hosted workspace.
+ * Fields that grant additional capabilities are reset to safe defaults. */
+export function downgradeProfileForHostedWorkspace(profile: NewBotDefaults["profile"]): NewBotDefaults["profile"] {
+  if (!profile) return profile;
+  return {
+    ...profile,
+    alwaysAllow: undefined,
+    toolScope: undefined,
+    cwd: undefined,
+    computer: undefined,
+    mcpServers: undefined,
+    composio: undefined,
+    browser: undefined,
+  };
 }
 
 /** The level a bot made by team setup or an import starts at, under bot creation's rules for the saved New bot level: no Custom, no Full in a hosted
