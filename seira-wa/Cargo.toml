@@ -56,5 +56,9 @@ required-features = ["client"]
 name = "network"
 required-features = ["client"]
 
+[[test]]
+name = "normalize"
+required-features = ["client"]
+
 [lints.rust]
 unsafe_code = "forbid"

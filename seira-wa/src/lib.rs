@@ -6,9 +6,11 @@ pub mod backend;
 pub mod client;
 pub mod command;
 pub mod engine;
-mod event;
+pub mod event;
 #[cfg(feature = "client")]
 pub mod network;
+#[cfg(feature = "client")]
+pub mod normalize;
 #[cfg(feature = "client")]
 mod session;
 pub mod stdio;
