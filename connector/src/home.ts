@@ -13,6 +13,7 @@ import {
   APPARMOR_PROFILE, BACKUPS_KEPT, HARDENED_LAUNCHER_VERSION, HIDEPID_CAPABILITIES, HOME_CAPABILITIES, HOME_OOM_SCORE_ADJ, HOME_PORT, HOME_SECRET_ENV, HOME_SECRETS_DIR, HOME_TLS_PORT,
   HOME_SECRETS_TARGET, HOME_SHM_BYTES, HOME_STOP_TIMEOUT_S, LABELS, LEASE_FIXED_VERSION, NAMES,
 } from "./settings.ts";
+import { CLONED_SINCE, sameCloneRecord } from "./clone-record.ts";
 import type { HomeRecord, Operation, StateStore } from "./state.ts";
 import type { Transfer } from "./transfer.ts";
 
@@ -343,6 +344,11 @@ export class Home {
       const wasRunning = (await this.docker.containerInspect(NAMES.home))?.State.Running === true;
       this.begin({ jobId, type: "restore", phase: "stop", previousImage: image, nextImage: null, target: source, dataAtRisk: false, wasRunning });
       await this.stopAndCopy(image, wasRunning);
+      if (!(await this.cloneRecordKept(image, NAMES.dataVolume, source).catch(() => false))) {
+        this.finish({});
+        if (wasRunning) await this.restartAfter(image);
+        throw new JobFailure("docker", `Backup ${id} was not restored, and nothing was changed: ${CLONED_SINCE}, or its record of that could not be compared.`);
+      }
       this.phase({ phase: "copy", dataAtRisk: true });
       try {
         await this.overwriteVolume(image, source, NAMES.dataVolume);
@@ -425,11 +431,12 @@ export class Home {
         await this.wipeVolume(image, NAMES.dataVolume);
         const unpacked = await this.helper(image, [DATA, { ...this.stateMount(), ReadOnly: true }], ["tar", "-C", "/data", "-xzpf", `/state/${archive}`], COPY_CAPS);
         if (unpacked.code !== 0) throw new Error(lastLine(unpacked.output) || `tar exited ${unpacked.code}`);
+        if (!(await this.cloneRecordKept(image, NAMES.snapshotVolume, NAMES.dataVolume))) throw new Error(CLONED_SINCE);
       } catch (error) {
         await this.putBackSnapshot(image);
         this.finish({});
         if (wasRunning) await this.restartAfter(image);
-        throw new JobFailure("transfer_failed", `The archive could not be unpacked (${errorText(error)}); the data is as it was.`);
+        throw new JobFailure("transfer_failed", `The archive could not be put in place (${errorText(error)}); the data is as it was.`);
       } finally {
         rmSync(this.state.path(archive), { force: true });
       }
@@ -487,8 +494,14 @@ export class Home {
       }
       if (op.dataAtRisk && previous) {
         await this.docker.removeContainer(NAMES.home);
-        await this.putBackSnapshot(previous);
-        outcome = "the data was put back as it was before";
+        // Past that phase the records were compared, and the data may be half put back.
+        if (op.type === "update" && op.phase !== "rollback" && !(await this.cloneRecordKept(previous, NAMES.dataVolume, NAMES.snapshotVolume))) {
+          image = op.nextImage;
+          outcome = `the data was left as it is, because ${CLONED_SINCE}`;
+        } else {
+          await this.putBackSnapshot(previous);
+          outcome = "the data was put back as it was before";
+        }
       }
       if (op.type === "backup" && op.target) await this.docker.removeVolume(op.target);
       if ((op.type === "export-disk" || op.type === "import-disk") && op.target) rmSync(this.state.path(op.target), { force: true });
@@ -720,15 +733,27 @@ export class Home {
     if (copied.code !== 0) throw new Error(`copying the data back failed (${lastLine(copied.output)})`);
   }
 
+  private async cloneRecordKept(image: string, live: string, copy: string): Promise<boolean> {
+    // A helper that mounts a missing volume would make an empty one.
+    if (!(await this.docker.volumeInspect(copy))) throw new JobFailure("rollback_failed", "The safety copy of the data is missing; the data was left as it is.");
+    return sameCloneRecord((mounts, command, caps) => this.helper(image, mounts, command, caps), { Type: "volume", Source: live, Target: "/to" }, { Type: "volume", Source: copy, Target: "/from" });
+  }
+
   private async putBackSnapshot(image: string): Promise<void> {
     if (!(await this.docker.volumeInspect(NAMES.snapshotVolume))) throw new JobFailure("rollback_failed", "The safety copy of the data is missing; the data was left as it is.");
     await this.overwriteVolume(image, NAMES.snapshotVolume, NAMES.dataVolume);
   }
 
   private async rollBack(previous: string, env: Record<string, string>, why: string): Promise<never> {
-    this.phase({ phase: "rollback" });
     if ((await this.docker.containerInspect(NAMES.home))?.State.Paused) await this.docker.unpauseContainer(NAMES.home);
     await this.docker.removeContainer(NAMES.home);
+    const next = this.state.home().operation?.nextImage;
+    if (next && !(await this.cloneRecordKept(previous, NAMES.dataVolume, NAMES.snapshotVolume))) {
+      this.finish({ image: next, previousImage: previous, desired: "running" });
+      await this.restartAfter(next);
+      throw new JobFailure("rollback_failed", `${why}. The new version and its data were left as they are: ${CLONED_SINCE}.`, next);
+    }
+    this.phase({ phase: "rollback" });
     await this.putBackSnapshot(previous);
     this.phase({ dataAtRisk: false });
     let back = false;
