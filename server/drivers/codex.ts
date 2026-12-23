@@ -334,6 +334,8 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
       pid?: number;
     }
     const active = new Map<string, Turn>();
+    /** Threads whose turn was completed although its process was never seen to stop. */
+    const unstopped = new Map<string, () => Promise<boolean>>();
 
     const emit = (event: RuntimeEvent) => {
       for (const l of Array.from(listeners)) l(event);
@@ -688,7 +690,8 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
         completeStoppedTurn = complete;
         if (await stop()) return;
         emit({ ...base(threadId, turnId), type: "runtime.error", message: "codex did not shut down after termination was requested" });
-        await keepStopping(terminate, () => active.get(threadId)?.stop === stop);
+        const owned = () => active.get(threadId)?.stop === stop;
+        if (!(await keepStopping(terminate, owned)) && owned()) unstopped.set(threadId, terminate);
         complete();
       };
 
@@ -1612,6 +1615,12 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
       sendTurn,
       interruptTurn: async (threadId) => {
         await active.get(threadId)?.stop();
+      },
+      endSession: async (threadId) => {
+        const left = unstopped.get(threadId);
+        for (const stop of [active.get(threadId)?.stop, left]) if (stop && !(await stop())) return false;
+        if (unstopped.get(threadId) === left) unstopped.delete(threadId);
+        return !active.has(threadId);
       },
       steer: async (threadId, text) => {
         const turn = active.get(threadId);

@@ -2887,6 +2887,14 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`)
     await instance.adapter.sendTurn({ threadId: "t-stop-never", text: "hi" });
     await expect(recorder.until((e) => e.type === "turn.completed", 10_000)).resolves.toMatchObject({ ok: true });
     expect(instance.adapter.hasSession("t-stop-never")).toBe(false);
+    expect(await instance.adapter.endSession!("t-stop-never")).toBe(false);
+    recorder.events.length = 0;
+    await instance.adapter.sendTurn({ threadId: "t-stop-never", text: "again" });
+    expect(await instance.adapter.endSession!("t-stop-never")).toBe(false);
+    stopping.mockRestore();
+    await vi.waitFor(async () => expect(await instance.adapter.endSession!("t-stop-never")).toBe(true), { timeout: 10_000 });
+    expect(await instance.adapter.endSession!("t-stop-never")).toBe(true);
+    expect(await instance.adapter.endSession!("t-stop-never")).toBe(true);
   });
 
   it("relaunches after a transient startup failure even when the old process's stop is unconfirmed", async () => {
