@@ -314,7 +314,16 @@ const action: Reader = (raw, path) => {
     const json = JSON.stringify(raw.payload);
     if (json === undefined) return fail(`${path}.payload`, "must be JSON");
     if (json.length > WIDGET_LIMITS.actionPayloadBytes) return fail(`${path}.payload`, `must be at most ${WIDGET_LIMITS.actionPayloadBytes} characters of JSON`);
-    out.payload = JSON.parse(json) as JsonValue;
+    const parsed = JSON.parse(json) as JsonValue;
+    // Prevent prototype pollution: strip unsafe keys from the parsed payload
+    if (isRecord(parsed)) {
+      for (const unsafeKey of UNSAFE_KEYS) {
+        if (Object.hasOwn(parsed, unsafeKey)) {
+          delete parsed[unsafeKey];
+        }
+      }
+    }
+    out.payload = parsed;
   }
   if (out.type === "open_url" && !isWebUrl(isRecord(out.payload) ? out.payload.url : undefined, ["http:", "https:"])) {
     return fail(`${path}.payload.url`, "open_url needs an http or https url");

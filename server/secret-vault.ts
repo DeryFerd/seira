@@ -55,7 +55,18 @@ function privateFolder(path: string, create: "one" | "all"): void {
   }
   const info = lstatSync(path);
   if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("the private secrets folder is not a plain folder");
-  if (process.platform === "win32") return;
+  if (process.platform === "win32") {
+    // On Windows, enforce ACLs: remove inheritance and set explicit deny for everyone except owner.
+    // This is a best-effort hardening; full ACL management would require native modules.
+    try {
+      const { execFileSync } = require("node:child_process");
+      // Remove inheritance and set explicit ACL: only owner has full control
+      execFileSync("icacls", [path, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:F`], { stdio: "ignore" });
+    } catch {
+      // Ignore ACL errors - non-critical hardening
+    }
+    return;
+  }
   if (typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("the private secrets folder belongs to someone else");
   if ((info.mode & 0o077) !== 0) chmodSync(path, 0o700);
 }
