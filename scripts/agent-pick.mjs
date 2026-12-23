@@ -100,12 +100,10 @@ const isBot = (comment) => comment.user?.type === "Bot";
 const edited = (comment) =>
   comment.updated_at !== undefined && new Date(comment.updated_at).getTime() > new Date(comment.created_at).getTime();
 
-const UNKNOWN_ROLE = "unknown";
-
 const countsAsRecord = (comment, roles) => {
   if (isBot(comment)) return true;
   const role = roles.get(authorOf(comment));
-  return WRITER_ROLES.has(role) || role === UNKNOWN_ROLE;
+  return WRITER_ROLES.has(role);
 };
 
 const mayRelease = (claim, comment, roles) =>
