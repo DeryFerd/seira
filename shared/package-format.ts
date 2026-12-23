@@ -85,6 +85,9 @@ const skillName = requiredText(64).refine(isSkillName, { message: "must be a low
 const portableSource = optionalText(2_000).refine(
   (value) => value === undefined || !/^(?:[a-z]:[\\/]|[\\/]|\\\\|file:)/i.test(value),
   { message: "must not be an absolute path" },
+).refine(
+  (value) => value === undefined || !/\.\./.test(value),
+  { message: "must not contain directory traversal sequences" },
 );
 const skillInstructions = z
   .string({ error: "must be text" })
