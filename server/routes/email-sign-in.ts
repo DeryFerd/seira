@@ -11,6 +11,7 @@ import { labelFromUserAgent, parseCookies, requestOrigin, requestSource, session
 import { cookieMaxAgeSeconds, type SessionRegistry } from "../sessions.ts";
 import { SIGNIN_CODE_TTL_MS } from "../sign-in-mail.ts";
 import { mailLanguage } from "../sign-in-mail-relay.ts";
+import { loggedCode, withLogCode } from "../log-code.ts";
 import { refusalBody, userError } from "../user-errors.ts";
 
 const ATTEMPT_COOKIE = "seira_signin_attempt";
@@ -159,7 +160,7 @@ export async function emailSignInRoute(deps: EmailSignInRouteDeps, req: Incoming
     // A code read from the mailbox alone signs nobody in: only the browser or app of the latest start for this address may verify it.
     if (!deps.attempts.matches(attemptToken, email)) {
       sessions.noteFailure(source);
-      console.warn(`email sign-in refused from ${source}: attempt not bound to this ${app ? "app" : "browser"}`);
+      console.warn(withLogCode(loggedCode(CODE_WRONG), `email sign-in refused from ${source}: attempt not bound to this ${app ? "app" : "browser"}`));
       json(res, CODE_WRONG.status, refusalBody(CODE_WRONG));
       return true;
     }
@@ -167,7 +168,7 @@ export async function emailSignInRoute(deps: EmailSignInRouteDeps, req: Incoming
     const verified = await emailSignIn.verify(email, code);
     if (!verified.ok) {
       if (verified.status === 401 || verified.status === 403 || verified.status === 429) sessions.noteFailure(source);
-      console.warn(`email sign-in refused from ${source}: ${verified.error}`);
+      console.warn(withLogCode(loggedCode(verified), `email sign-in refused from ${source}: ${verified.error}`));
       json(res, verified.status, refusalBody(verified));
       return true;
     }
@@ -190,8 +191,9 @@ export async function emailSignInRoute(deps: EmailSignInRouteDeps, req: Incoming
       saved = false;
     }
     if (!saved) {
-      console.error("email sign-in refused: the end of the old account's passkeys could not be saved");
-      json(res, 503, userError("serverError.passkey.saveFailed"));
+      const refused = userError("serverError.passkey.saveFailed");
+      console.error(withLogCode(refused.errorCode, "email sign-in refused: the end of the old account's passkeys could not be saved"));
+      json(res, 503, refused);
       return true;
     }
     const issued = sessions.issue({ label: label.trim() || labelFromUserAgent(req.headers["user-agent"]), scopes: verified.scopes, userId: verified.userId, email: verified.email });
