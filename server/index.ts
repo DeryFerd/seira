@@ -260,11 +260,8 @@ import {
   restoreChannelMessages,
   type ChannelQueueItem,
 } from "./channel-queue.ts"; import { copyRoomPick, pointedResponders, roomPickBots, takeRoomPick, undeliveredPickBots, type RoomPick } from "./room-pointed.ts";
-import {
-  acceptedSendMatch,
-  sendFingerprint,
-  SendSequencer,
-} from "./send-idempotency.ts";
+import { acceptedSendMatch, sendFingerprint, SendSequencer } from "./send-idempotency.ts";
+import { receiptLine, savedWithoutTurn, settleTurnOwed } from "./unstarted-send.ts";
 import { EventBus } from "./harness/bus.ts"; import { publicReplyEvent } from "./harness/public-reply.ts";
 import { ENGINE_LIST_REUSE_MS, engineMemory, enginesByUse, ProviderRegistry } from "./harness/registry.ts"; import { afterFirstEngineRead, holdUntilFirstEngineRead } from "./first-engine-read.ts"; import { HANDOFF_BROWSER_NOTE, HANDOFF_BROWSER_ONLY, handoffSurface, StoppedHandoffs, stoppedHandoffResult } from "./host/handoff-browser.ts";
 import { ManagedDesktopProviders } from "./managed-desktop.ts";
@@ -3490,7 +3487,7 @@ type GroupTurnOperation = {
   queuedQueueIds?: string[];
   line?: RoomRoundLine; groupTags?: GroupTagRun;
   /** The person's room line this run answers (its member turns, mentions included, act for whoever wrote it), or the handed-on work it does. */
-  requestMessageId?: string; handedFor?: HandedRun; /** Whether a person's own line started this run, or the work handed on to it traces to one (usage-caps.ts). */ personStarted?: boolean; /** A coordinated run that already started carries on: no usage cap refuses it. */ continuesRun?: boolean;
+  requestMessageId?: string; /** Takes the mark away that a resend may start this run. */ settleOwed?: () => void; handedFor?: HandedRun; /** Whether a person's own line started this run, or the work handed on to it traces to one (usage-caps.ts). */ personStarted?: boolean; /** A coordinated run that already started carries on: no usage cap refuses it. */ continuesRun?: boolean;
   /** The thread of the line that started this run, decided once there; unset for the room itself. A run that a server prompt
    * starts (a goal step, a handoff, a bot's mention) has none, so its context and its replies stay in the room. */
   threadRootId?: string;
@@ -4457,7 +4454,7 @@ function cancelGroupTurnOperations(
   roomMemberLock.releaseThread(threadId);
   for (const operation of groupTurnOperations.get(groupId) ?? []) {
     if (operation.threadId !== threadId) continue;
-    operation.cancelled = true;
+    operation.cancelled = true; operation.settleOwed?.();
     if (operation.goalCoordinatorTurn) goalTurns.stop(operation.goalCoordinatorTurn);
     operation.cancellation.abort();
     finishGroupGoalRun(groupId, operation, outcome.status, outcome.detail);
@@ -6968,7 +6965,7 @@ function drainQueuedSendsNow() {
   );
 }
 
-async function startOrQueueDirectMessage(botId: string, threadId: string, text: string, replyTo?: ReplyTarget, sendId?: string, sender?: ResolvedSender, trigger?: UsageTrigger, via?: "call", callId?: string, dataContext?: DataContext, app?: { context?: string; fromApp?: Message["fromApp"]; pointed?: Message["pointed"]; whiteboardView?: Message["whiteboardView"] }, mentions?: string[], recoveryTried?: readonly string[], ownerProof?: boolean) {
+async function startOrQueueDirectMessage(botId: string, threadId: string, text: string, replyTo?: ReplyTarget, sendId?: string, sender?: ResolvedSender, trigger?: UsageTrigger, via?: "call", callId?: string, dataContext?: DataContext, app?: { context?: string; fromApp?: Message["fromApp"]; pointed?: Message["pointed"]; whiteboardView?: Message["whiteboardView"] }, mentions?: string[], recoveryTried?: readonly string[], ownerProof?: boolean, saved?: Message) {
   const decision = admit("direct", {}, {
     atCapacity: botAtThreadCapacity(botId, threadId),
     threadBusy: threadBusy(botId, threadId),
@@ -6987,12 +6984,12 @@ async function startOrQueueDirectMessage(botId: string, threadId: string, text: 
       via,
       callId,
       reaction: replyTo?.reactedWith,
-      recoveryTried, owner: ownerProof,
+      recoveryTried, owner: ownerProof, ...(saved ? { rowId: saved.id } : {}),
     });
     return { ok: true as const, queued: true as const, queueId: queued.id, threadId, reason: decision.reason, why: waitWords.queued(threadId, decision.reason) };
   }
-  const message = await startTurn(botId, text, { threadId, replyTo, sendId, sender, trigger, via, callId, dataContext, app, mentions, allowRoomTurnElsewhere: true, ...(ownerProof ? { ownerRows: 1 } : {}), ...(recoveryTried ? { automaticRecoveryTried: [...recoveryTried] } : {}) });
-  return { ok: true as const, threadId, message };
+  const message = await startTurn(botId, text, { threadId, replyTo, sendId, sender, trigger, via, callId, dataContext, app, mentions, allowRoomTurnElsewhere: true, ...(saved ? { userMessage: saved } : {}), ...(ownerProof ? { ownerRows: 1 } : {}), ...(recoveryTried ? { automaticRecoveryTried: [...recoveryTried] } : {}) });
+  return { ok: true as const, threadId, message: receiptLine(message) };
 }
 
 class DirectSendRefused extends Error {
@@ -7029,6 +7026,7 @@ async function acceptDirectSend(
     sendId ? `bot:${botId}:${threadId}:${sendId}` : undefined,
     sendFingerprint(text, replyTo?.id),
     async (): Promise<DirectSendReceipt> => {
+      let saved: Message | undefined;
       if (sendId) {
         if (cancelledChatFollowup("bot", botId, threadId, sendId)) {
           throw new PublicError("this queued sendId was cancelled; send a new message to try again", 409);
@@ -7037,12 +7035,10 @@ async function acceptDirectSend(
         if (accepted.kind === "conflict") {
           throw new PublicError("sendId already belongs to another message", 409);
         }
-        if (accepted.kind === "match") {
-          const canonical = {
-            ok: true as const,
-            threadId,
-            message: accepted.message,
-          };
+        if (accepted.kind === "match" && !guardedStart && savedWithoutTurn({ message: accepted.message, messages: store.messagesFor(threadId),
+          work: coordinator.inThread(threadId, { since: accepted.message.at }), starting: false, sender, via })) saved = accepted.message;
+        else if (accepted.kind === "match") {
+          const canonical = { ok: true as const, threadId, message: receiptLine(accepted.message) };
           return accepted.message.steered
             ? { ...canonical, steered: true as const }
             : canonical;
@@ -7072,6 +7068,7 @@ async function acceptDirectSend(
       }
 
       if (guardedStart) return guardedStart(currentAtStart);
+      if (saved) return startOrQueueDirectMessage(botId, threadId, text, replyTo, sendId, sender, trigger, via, callId, dataContext, app, mentions, undefined, ownerProof, saved);
 
       const typedStop = await stopOnTypedCommand({ botId, threadId, text, trigger, personPresent, fromApp: Boolean(app), busy: currentAtStart.busy === true, row: { replyToId: replyTo?.id, sendId, sender, ...spokenLineFields(via, callId) }, by: { ...(sender?.id ? { person: sender.id } : {}), admin: admin === true } });
       if (typedStop) return typedStop;
@@ -7475,7 +7472,7 @@ async function beginTurn(
           text,
           replyToId: opts?.replyTo?.id,
           reaction: opts?.replyTo?.reactedWith,
-          sendId: opts?.sendId,
+          sendId: opts?.sendId, ...(opts?.sendId ? { turnOwed: true as const } : {}),
           ...(opts?.dataContext ? { dataContext: opts.dataContext } : {}), ...(opts?.app?.fromApp ? { fromApp: opts.app.fromApp } : {}), ...(opts?.app?.pointed ? { pointed: opts.app.pointed } : {}), ...(opts?.app?.whiteboardView ? { whiteboardView: opts.app.whiteboardView } : {}),
           peerAsk: opts?.peerAsk,
           sender: opts?.sender,
@@ -7486,7 +7483,7 @@ async function beginTurn(
   const personLine = !opts?.coordination && !opts?.cardContinuation && !opts?.automationSource && !opts?.compactOnly
     && !opts?.computerSelectionContinuation && !opts?.editedMessageId && !commsDepth && !opts?.peerAsk && !userMessage.peerAsk; if (personLine) cloudConnections.personTurn(bot, threadId);
   if (personLine && !userMessage.relayed && (coordinator.answer(threadId, text) || signInSettle.answerInChat(bot.id, threadId, text))) {
-    askCards.answeredInWords(threadId, text);
+    askCards.answeredInWords(threadId, text); settleTurnOwed(store, threadId, userMessage);
     store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: serverLine(threadLanguage(threadId), "server.teammates.answerPassed"), ok: true } });
     opts?.onTurnSettled?.();
     queueMicrotask(drainQueuedSends);
@@ -10463,7 +10460,7 @@ async function runGroupGoalOperation(args: {
   });
 }
 
-type StartGroupTurnOptions = {
+type StartGroupTurnOptions = { /** The line is already in the transcript: start its turn without a second one. */ savedMessage?: Message;
   threadId?: string;
   goalCoordinatorBotId?: string;
   goalRunId?: string; mentions?: string[]; threadRootId?: string; alsoInRoom?: boolean;
@@ -10516,7 +10513,7 @@ function startGroupTurn(
       })()
     : [];
   const queuedGroup = options.queuedGroup;
-  const message = queuedGroup && queuedGroup.length > 0
+  const message = options.savedMessage ?? (queuedGroup && queuedGroup.length > 0
     ? (() => {
         for (const item of queuedGroup.slice(0, -1)) {
           store.appendMessage(threadId, {
@@ -10555,12 +10552,13 @@ function startGroupTurn(
         replyToId: replyTo?.id,
         threadRootId: options.threadRootId, alsoInRoom: options.alsoInRoom,
         reaction: replyTo?.reactedWith,
-        sendId,
+        sendId, ...(sendId && !queueId ? { turnOwed: true as const } : {}),
         channelMode,
         queueId,
         via: options.via,
         sender: options.sender, ...(options.pointed ? { pointed: options.pointed.refs } : {}),
-      });
+      }));
+  const settleOwed = () => companyShutdown || settleTurnOwed(store, threadId, message);
   if (options.trigger) turnTriggers.set(threadId, options.trigger);
   const titled = group.dm ? null : store.titleGroupTaskFromFirstMessage(group.id, text, threadId);
   const snippet = titled?.title;
@@ -10618,6 +10616,7 @@ function startGroupTurn(
         tool: { name: unavailableMessage, ok: false },
       });
     }
+    settleOwed();
     return message;
   }
 
@@ -10641,7 +10640,7 @@ function startGroupTurn(
     goalCoordinator || autoRoute ? [] : responders.map((responder) => responder.id),
   );
   // Only a person's own chat line; cloudHomeLendingRefusal still proves it is the owner's.
-  operation.personStarted = message.role === "user" && !message.via && (!options.trigger || options.trigger.kind === "user" || options.trigger.kind === "owner");
+  operation.settleOwed = settleOwed; operation.personStarted = message.role === "user" && !message.via && (!options.trigger || options.trigger.kind === "user" || options.trigger.kind === "owner");
   if (!goalCoordinator && operation.personStarted) operation.requestMessageId = message.id;
   // The thread of the line that starts the run, or of the last line of a drained burst (the one the turn answers).
   if (!goalCoordinator && message.role === "user") operation.threadRootId = message.threadRootId;
@@ -10727,7 +10726,7 @@ function startGroupTurn(
       }
     }
   });
-  const tracked = next.finally(() => { try { for (const id of roomPickBots(operation.pick)) if (!unsentPick.includes(id)) notePickNotSent(id); } finally { finishGroupTurnOperation(groupId, operation); } });
+  const tracked = next.finally(() => { try { for (const id of roomPickBots(operation.pick)) if (!unsentPick.includes(id)) notePickNotSent(id); settleOwed(); } finally { finishGroupTurnOperation(groupId, operation); } });
   groupQueues.set(threadId, tracked.catch(() => {}));
   return message;
 }
@@ -15195,7 +15194,7 @@ for (const row of chatFollowups()) {
   if (!owned) { settleChatFollowups([row.id], "cancelled"); continue; }
   settleChatFollowups([row.id], "interrupted");
   const messages = store.messagesFor(row.threadId);
-  const recovered = messages.find((message) => message.queueId === row.id && message.role === "user") ?? store.appendMessage(row.threadId, {
+  const recovered = messages.find((message) => (message.queueId === row.id || (row.kind === "bot" && message.id === row.payload.rowId)) && message.role === "user") ?? store.appendMessage(row.threadId, {
     role: "user", kind: "text", text: row.payload.text, replyToId: row.payload.replyToId,
     sendId: row.payload.sendId, queueId: row.id, sender: row.payload.sender,
     ...(row.kind === "channel" ? { channelMode: row.payload.mode, via: row.payload.via } : {}),
