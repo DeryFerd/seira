@@ -396,10 +396,18 @@ export const MIN_SECRET_LENGTH = 8;
 /** A name in the home's environment that holds a secret. Every name in HOME_SECRET_ENV ends this way. */
 export const CREDENTIAL_NAME = /(?:SECRET|TOKEN|GRANT|KEY|PASSWORD)$/;
 
-/** Why `value` cannot be a secret the connector can hide, or null. An empty value is unset: there is nothing to hide. */
+/** Why `value` cannot be a secret the connector can hide, or null. An empty value is unset: there is nothing to hide.
+ * Rejects all-lowercase, all-uppercase, all-digit, or repeated-character secrets: an 8-character all-lowercase secret
+ * is trivially guessable, so require mixed case plus at least one digit or symbol. */
 export function secretProblem(value: string): string | null {
   if (value === "") return null;
   if (value.length < MIN_SECRET_LENGTH) return `must be empty or at least ${MIN_SECRET_LENGTH} characters`;
+  const hasLower = /[a-z]/.test(value);
+  const hasUpper = /[A-Z]/.test(value);
+  const hasDigit = /[0-9]/.test(value);
+  const hasSymbol = /[^A-Za-z0-9]/.test(value);
+  const classes = [hasLower, hasUpper, hasDigit, hasSymbol].filter(Boolean).length;
+  if (classes < 2) return "needs mixed case plus a digit or symbol";
   try {
     encodeURIComponent(value);
   } catch {

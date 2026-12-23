@@ -14,7 +14,7 @@ const HOME = `ghcr.io/seira-bot/seira-cloud-home@sha256:${"a".repeat(64)}`;
 const CONNECTOR = `ghcr.io/seira-bot/seira-connector@sha256:${"b".repeat(64)}`;
 const env = {
   SEIRA_CLOUD_ROLE: "home", SEIRA_CLOUD_MACHINE_ID: "3f9c2a4e-8b1d-4c6e-9a7f-2d5e8c1b0a93", SEIRA_CLOUD_ADMIN_URL: "https://cloud.example.test",
-  SEIRA_PUBLIC_URL: "https://acme.example.test", SEIRA_CLOUD_BOOTSTRAP_SECRET: "S".repeat(43),
+  SEIRA_PUBLIC_URL: "https://acme.example.test", SEIRA_CLOUD_BOOTSTRAP_SECRET: "Xy7z9kL2mN4pQ6rT",
 };
 
 describe("the connector protocol", () => {
@@ -112,6 +112,20 @@ describe("the connector protocol", () => {
     for (const url of ["http://storage.example.test/disk", "file:///etc/shadow", "https://user:pass@storage.example.test/", "not a url", "ftp://x/y", 7]) {
       expect(checkTransferUrl(url).ok, String(url)).toBe(false);
     }
+  });
+
+  it("rejects weak secrets: all-lowercase, all-uppercase, all-digit, or repeated chars", () => {
+    const bootstrap = "Xy7z9kL2mN4pQ6rT"; // mixed case + digit, 16 chars
+    const base = { ...env, SEIRA_CLOUD_BOOTSTRAP_SECRET: bootstrap };
+    const refused = (value: string) => checkHomeEnv({ ...base, SEIRA_X_TOKEN: value }).ok;
+    expect(refused("abcdefgh")).toBe(false);
+    expect(refused("ABCDEFGH")).toBe(false);
+    expect(refused("12345678")).toBe(false);
+    expect(refused("aaaaaaaa")).toBe(false);
+    expect(refused("Abcdefg1")).toBe(true);
+    expect(refused("Abcdefg!")).toBe(true);
+    expect(refused("aB1xYz9#")).toBe(true);
+    expect(refused("Ab1")).toBe(false);
   });
 
   it("keeps an enrolment answer only when every field is the Admin's shape, and a code only as Seira shows it", () => {
