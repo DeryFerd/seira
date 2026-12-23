@@ -97,12 +97,18 @@ function loopbackTrust(input: Parameters<typeof resolveLoopbackTrust>[0]): { tru
     return { trust: "owner", reason: "desktop app", ...(raw !== undefined ? { warning: "SEIRA_LOOPBACK_TRUST is ignored in the desktop app" } : {}) };
   }
   if (requested === "owner" || requested === "service") {
+    // Force service trust on a hosted workspace: a shared workspace must never let
+    // every bot's shell act as the owner, even when the operator asks for owner trust.
+    if (requested === "owner" && input.hostedWorkspace) {
+      return {
+        trust: "service",
+        reason: "SEIRA_LOOPBACK_TRUST ignored on hosted workspace",
+        warning: "SEIRA_LOOPBACK_TRUST=owner on a shared workspace is ignored: every bot's shell stays at service trust so bots cannot change settings or approve cards as the owner",
+      };
+    }
     return {
       trust: requested,
       reason: "SEIRA_LOOPBACK_TRUST",
-      ...(requested === "owner" && input.hostedWorkspace
-        ? { warning: "SEIRA_LOOPBACK_TRUST=owner on a shared workspace: every bot's shell can change settings and approve cards as the owner" }
-        : {}),
     };
   }
   if (raw !== undefined && requested !== "") {

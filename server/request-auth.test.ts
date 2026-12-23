@@ -985,8 +985,9 @@ describe("loopback trust: owner on one person's machine, service on a shared wor
     expect(pick({ SEIRA_LOOPBACK_TRUST: "service" })).toEqual({ trust: "service", reason: "SEIRA_LOOPBACK_TRUST", localBrowsers: false });
     expect(pick({ SEIRA_LOOPBACK_TRUST: " Service " }).trust).toBe("service");
     const forced = pick({ SEIRA_LOOPBACK_TRUST: "owner" }, { hostedWorkspace: true });
-    expect(forced.trust).toBe("owner");
-    expect(forced.warning).toMatch(/shared workspace/);
+    expect(forced.trust).toBe("service");
+    expect(forced.warning).toMatch(/ignored/);
+    expect(forced.warning).toMatch(/service trust/);
     const typo = pick({ SEIRA_LOOPBACK_TRUST: "own3r\n" });
     expect(typo.trust).toBe("service");
     expect(typo.warning).toMatch(/not owner or service/);
