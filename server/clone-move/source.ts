@@ -89,7 +89,13 @@ export function createCloneSource({ move, host, version, data, problem, whileIdl
         body: part ? new Uint8Array(part.bytes) : JSON.stringify(body),
       });
       if (response.status === 507) return { got: "nothing", said: TEXT.notSaved };
-      const read: unknown = JSON.parse(await textOf(response));
+      const text = await textOf(response);
+      let read: unknown;
+      try {
+        read = JSON.parse(text);
+      } catch {
+        return response.status < 500 ? { got: "nothing", said: TEXT.odd } : { got: "nothing" };
+      }
       if (response.status === 200) return { got: "answer", body: read };
       const said = errorBody.safeParse(read);
       // A proxy in front of a server that is down answers for it.

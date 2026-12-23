@@ -164,6 +164,15 @@ it("keeps through silence and a restart that the new server works, and which fil
   expect(silent.asked, "it went on with a copy that is done").toEqual(["status"]);
 });
 
+it("calls a non-JSON answer odd, while a proxy page for a down server stays unreachable", async () => {
+  const odd = old({ open: () => new Response("not json", { status: 200 }) });
+  await expect(odd.source.reserve("https://new.example.com", "code")).rejects.toThrow("can't use");
+  const refused = old({ open: () => new Response("<html>bad request</html>", { status: 400 }) });
+  await expect(refused.source.reserve("https://new.example.com", "code")).rejects.toThrow("can't use");
+  const proxy = old({ open: () => new Response("<html>502 Bad Gateway</html>", { status: 502 }) });
+  await expect(proxy.source.reserve("https://new.example.com", "code")).rejects.toThrow("didn't answer");
+});
+
 it("doesn't stop for a new server that can't read its data", async () => {
   const { source, move, asked } = old({ open: () => says(200, { identity: installation("new").identity(), grant: "g".repeat(43), version: "1.2.2" }) });
   await expect(source.reserve("https://new.example.com", "code")).rejects.toThrow("runs an older version of Seira");
