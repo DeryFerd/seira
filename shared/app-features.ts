@@ -205,6 +205,13 @@ export const APP_FEATURES: readonly AppFeature[] = [
     releaseNotes: ["nativeWhiteboard"],
   },
   {
+    id: "documents",
+    name: "Documents",
+    place: "The + button of the message box, then Document; New document on the Library tab of a bot's panel; a Document card in the chat",
+    does: "A document of one chat in blocks (headings, text, lists, to-dos, code, tables) that the person and the bot edit together beside the chat. Downloads as Markdown. Each bot change shows as a card; a person's newer edit is never overwritten.",
+    tools: ["document"],
+  },
+  {
     id: "waits",
     name: "Waits",
     place: "in the chat where the bot set the wait",
@@ -567,7 +574,7 @@ export const APP_FEATURES: readonly AppFeature[] = [
     id: "pages-apps",
     name: "Estates (pages and apps)",
     place: "Estates under Tools in the sidebar (in Simple mode, in the menu under the person's name); it was called Published apps before",
-    does: "Pages and apps a bot put online, each with its link, who can open it, a preview and Delete. Drafts lists each chat whiteboard once, and show_html pages (slides, mockups). Publishing needs the person's request; app hosting is in Cloud plans.",
+    does: "Pages and apps a bot put online, each with its link, who can open it, a preview and Delete. Drafts lists chat whiteboards, documents and show_html pages. Publishing needs the person's request; app hosting is in Cloud plans.",
     tools: ["publish_page", "unpublish_page", "publish_app", "check_app_hosting"],
     releaseNotes: ["estates", "estatesDrafts", "chatDrafts"],
   },
