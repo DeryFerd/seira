@@ -553,16 +553,29 @@ export class SessionRegistry {
     const replay = attemptId ? this.replays.find((r) => r.attemptId === attemptId && r.browser === browser && sameDigest(r.codeHash, presented)) : undefined;
     if (replay) return replay.result;
     const unnamed = unnamedSource(input.source);
-    const lock = unnamed ? { locked: false, retryAfterMs: 0 } : this.lockState(this.codeFailures, input.source);
-    if (lock.locked) {
-      const until = now + lock.retryAfterMs;
-      return { ok: false, status: 429, code: "pairing_too_many", ...userError("serverError.pair.tooMany", { seconds: Math.ceil(lock.retryAfterMs / 1000), until, time: utcClock(until) }) };
+    // Behind NAT every visitor shares one source address. Key per-client
+    // failures on the client-made attemptId when present so one visitor's wrong
+    // codes do not lock out everyone else on the same NAT. A separate global
+    // unnamed-source counter still locks out all unnamed sources when failures
+    // across all of them exceed a higher threshold.
+    const perClientSource = unnamed && attemptId ? `${UNNAMED_SOURCES}:${attemptId}` : input.source;
+    const unnamedLock = unnamed ? this.lockState(this.codeFailures, UNNAMED_SOURCES) : { locked: false, retryAfterMs: 0 };
+    const lock = unnamed ? this.lockState(this.codeFailures, perClientSource) : this.lockState(this.codeFailures, input.source);
+    if (unnamedLock.locked || lock.locked) {
+      const until = now + Math.max(lock.retryAfterMs, unnamedLock.retryAfterMs);
+      return { ok: false, status: 429, code: "pairing_too_many", ...userError("serverError.pair.tooMany", { seconds: Math.ceil(until - now) / 1000, until, time: utcClock(until) }) };
     }
     const index = this.pairings.findIndex((p) => (p.browser === true) === browser &&
       (sameDigest(p.credentialHash, presented) || (!p.browser && sameDigest(p.codeHash, presented))));
     if (index < 0) {
-      if (unnamed) this.wrongFromUnnamed();
-      else this.recordFailure(this.codeFailures, PAIRING_LOCKOUT, input.source);
+      if (unnamed && attemptId) {
+        this.recordFailure(this.codeFailures, PAIRING_LOCKOUT, perClientSource);
+        this.recordFailure(this.codeFailures, PAIRING_LOCKOUT, UNNAMED_SOURCES);
+      } else if (unnamed) {
+        this.wrongFromUnnamed();
+      } else {
+        this.recordFailure(this.codeFailures, PAIRING_LOCKOUT, input.source);
+      }
       return { ok: false, status: 401, code: "pairing_code_wrong", ...userError("serverError.pair.codeWrong") };
     }
     const [pairing] = this.pairings.splice(index, 1);
