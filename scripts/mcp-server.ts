@@ -1374,8 +1374,27 @@ export function runStdio(): Promise<void> {
   });
 
   const activeRequests = new Set<Promise<void>>();
+  // Limit concurrent in-flight requests to prevent unbounded memory growth.
+  const MAX_CONCURRENT_REQUESTS = 100;
+  // Limit line length to 1 MB to prevent memory DoS via enormous single lines.
+  const MAX_LINE_LENGTH = 1024 * 1024;
 
   rl.on("line", (line) => {
+    // Check line length to prevent memory DoS via enormous single lines
+    if (line.length > MAX_LINE_LENGTH) {
+      const response = formatResponse(null, {
+        content: [
+          {
+            type: "text",
+            text: "Error: Line too long (max 1 MB)",
+          },
+        ],
+        isError: true,
+      });
+      process.stdout.write(response + "\n");
+      return;
+    }
+    if (activeRequests.size >= MAX_CONCURRENT_REQUESTS) {
     const task = (async () => {
       try {
         const response = await processMcpMessage(line);
