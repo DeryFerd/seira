@@ -243,6 +243,53 @@ func TestSecondLinkForTheSameNumberIsRejected(t *testing.T) {
 	r.shutdown()
 }
 
+func TestLogoutBlocksLinkAndAnotherLogoutForTheSameNumber(t *testing.T) {
+	release := make(chan struct{})
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	defer unblock()
+	logouts := 0
+	backend := mock{
+		logout: func(ctx context.Context, _ string) error {
+			logouts++
+			if logouts == 1 {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return nil
+		},
+		linkQR: func(context.Context, string, func(Code)) error {
+			t.Error("link ran while logout was running")
+			return nil
+		},
+	}
+	r := start(t, backend, 0)
+	r.send(`{"type":"logout","id":"r5","number":"n1"}`)
+	r.send(`{"type":"logout","id":"r6","number":"n1"}`)
+	if got := r.next(); got["id"] != "r6" || got["ok"] != false || got["error"] != "rejected" {
+		t.Fatalf("expected rejected logout, got %v", got)
+	}
+	r.send(`{"type":"link_qr","id":"r7","number":"n1"}`)
+	if got := r.next(); got["id"] != "r7" || got["ok"] != false || got["error"] != "rejected" {
+		t.Fatalf("expected rejected link, got %v", got)
+	}
+	unblock()
+	if got := r.next(); got["id"] != "r5" || got["ok"] != true {
+		t.Fatalf("expected first logout to finish, got %v", got)
+	}
+	if logouts != 1 {
+		t.Fatalf("logout ran %d times, want 1", logouts)
+	}
+	r.shutdown()
+}
+
 func TestUnsupportedCommandsFailWithoutStoppingTheLoop(t *testing.T) {
 	r := start(t, idle(t), 0)
 	r.send(`{"type":"send","id":"r7","number":"n1","chat":"123@s.whatsapp.net","text":"hi"}`)

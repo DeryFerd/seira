@@ -61,7 +61,7 @@ type Engine struct {
 	mu      sync.Mutex
 	err     error
 	running int
-	linking map[string]bool
+	busy    map[string]bool
 }
 
 // New makes an engine that writes events to `output`. A confirmTimeout of zero or less means
@@ -75,7 +75,7 @@ func New(output io.Writer, backend Backend, confirmTimeout time.Duration) *Engin
 		gate:    ack.New(writer, confirmTimeout),
 		ctx:     ctx,
 		cancel:  cancel,
-		linking: make(map[string]bool),
+		busy:    make(map[string]bool),
 	}
 }
 
@@ -128,7 +128,7 @@ func (e *Engine) handle(command wire.Command) {
 	case wire.TypeLinkQR, wire.TypeLinkCode:
 		e.start(command, func() error { return e.link(command) }, command.Number)
 	case wire.TypeLogout:
-		e.start(command, func() error { return e.backend.Logout(e.ctx, command.Number) }, "")
+		e.start(command, func() error { return e.backend.Logout(e.ctx, command.Number) }, command.Number)
 	default:
 		// send, revoke, typing and history_request wait for the client that sends messages.
 		e.write(wire.Failed(command.ID, command.Number, wire.ErrorFailed))
@@ -136,22 +136,22 @@ func (e *Engine) handle(command wire.Command) {
 }
 
 // start runs one command on its own goroutine, so a slow command never blocks `stored` answers.
-// `linkKey` is the number that a link command holds: one link at a time for each number.
-func (e *Engine) start(command wire.Command, run func() error, linkKey string) {
+// `busyKey` is the number that a link or logout holds: one at a time for each number.
+func (e *Engine) start(command wire.Command, run func() error, busyKey string) {
 	e.mu.Lock()
 	switch {
 	case e.running >= MaxInFlight:
 		e.mu.Unlock()
 		e.write(wire.Failed(command.ID, command.Number, wire.ErrorRateLimited))
 		return
-	case linkKey != "" && e.linking[linkKey]:
+	case busyKey != "" && e.busy[busyKey]:
 		e.mu.Unlock()
 		e.write(wire.Failed(command.ID, command.Number, wire.ErrorRejected))
 		return
 	}
 	e.running++
-	if linkKey != "" {
-		e.linking[linkKey] = true
+	if busyKey != "" {
+		e.busy[busyKey] = true
 	}
 	e.tasks.Add(1)
 	e.mu.Unlock()
@@ -161,8 +161,8 @@ func (e *Engine) start(command wire.Command, run func() error, linkKey string) {
 		err := run()
 		e.mu.Lock()
 		e.running--
-		if linkKey != "" {
-			delete(e.linking, linkKey)
+		if busyKey != "" {
+			delete(e.busy, busyKey)
 		}
 		e.mu.Unlock()
 		if e.ctx.Err() != nil {
