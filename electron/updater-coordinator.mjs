@@ -1,3 +1,4 @@
+import { isNewerVersion } from "./newer-version.mjs";
 import { UPDATE_TEXT, updateErrorCode, updateErrorMessage, updateErrorNeedsPerson } from "./update-errors.mjs";
 import { detailFields, updateWords } from "./update-words.mjs";
 
@@ -15,25 +16,6 @@ export function releaseNotesText(notes) {
       : "";
   const trimmed = text.trim();
   return trimmed ? trimmed.slice(0, 8000) : undefined;
-}
-
-/** True when `candidate` is a higher release than `base` (dotted numbers; a prerelease sorts below its release). */
-export function isNewerVersion(candidate, base) {
-  if (typeof candidate !== "string" || typeof base !== "string") return false;
-  const parse = (version) => {
-    const [core, pre] = version.trim().replace(/^v/, "").split("+")[0].split(/-(.*)/s);
-    return { nums: core.split(".").map((part) => Number.parseInt(part, 10) || 0), pre: pre ?? "" };
-  };
-  const a = parse(candidate);
-  const b = parse(base);
-  for (let i = 0; i < Math.max(a.nums.length, b.nums.length); i += 1) {
-    const diff = (a.nums[i] ?? 0) - (b.nums[i] ?? 0);
-    if (diff) return diff > 0;
-  }
-  if (a.pre === b.pre) return false;
-  if (!a.pre) return true;
-  if (!b.pre) return false;
-  return a.pre.localeCompare(b.pre, "en", { numeric: true }) > 0;
 }
 
 /** Three consecutive hourly failures: the app has gone about three hours without seeing the release feed. */
@@ -58,6 +40,8 @@ export function createUpdaterCoordinator(
   let actionOwnsState = false;
   // The downloaded or handed-off update the person has not acted on: { version, patch } (patch restores its card). Hourly checks look for a newer one.
   let staged = null;
+  /** While the old downloads are deleted (`whileIdle`), a check waits, so no download begins in that folder. */
+  let clearing = null;
   const routedErrors = new WeakSet();
   // Hourly checks fail quietly one at a time (offline laptop, a feed still uploading), but a feed that stays
   // unreachable must not leave the app on an old version with no sign of it.
@@ -179,6 +163,7 @@ export function createUpdaterCoordinator(
   });
 
   function check(manual = false) {
+    if (clearing) return clearing.then(() => check(manual));
     if (manual && downloadOperation) downloadOperation.manual = true;
     if (recoveryRequired || installOperation || (nativeStaging && (downloadOperation || nativeStagingStarted)) || (!manual && actionOwnsState && !(staged && !nativeStaging && !downloadOperation))) return Promise.resolve();
     if (checkOperation) {
@@ -239,7 +224,7 @@ export function createUpdaterCoordinator(
   }
 
   function install() {
-    if (recoveryRequired || installOperation || downloadOperation || (nativeStaging && !nativeReady)) return;
+    if (clearing || recoveryRequired || installOperation || downloadOperation || (nativeStaging && !nativeReady)) return;
     actionOwnsState = true;
     if (elevatedInstall) {
       elevate();
@@ -337,5 +322,16 @@ export function createUpdaterCoordinator(
     return staged?.patch.status === "downloaded" && typeof staged.version === "string" ? { version: staged.version } : null;
   }
 
-  return { check, install, installable };
+  /** Runs `work` on the download folder while nothing uses it, or answers null: an update downloads, waits for the person,
+   * installs, or left the updater in a state that only a restart ends. */
+  async function whileIdle(work) {
+    while (checkOperation || clearing) await (checkOperation?.promise ?? clearing);
+    if (staged || downloadOperation || installOperation || nativeStagingStarted || recoveryRequired) return null;
+    downloadedFiles = null;
+    const running = Promise.resolve().then(work);
+    clearing = running.then(() => {}, () => {}).finally(() => { clearing = null; });
+    return running;
+  }
+
+  return { check, install, installable, whileIdle };
 }
