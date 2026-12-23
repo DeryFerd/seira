@@ -368,7 +368,9 @@ export function createTraceRecorder(options: { dataDir: string; now?: () => numb
     if (turn.flushed) flush(turn, [span], false);
   }
 
-  function settle(threadId: string): TurnTraceFields | Record<string, never> {
+  function settle({ threadId, turnId }: { threadId: string; turnId?: string }): TurnTraceFields | Record<string, never> {
+    // A row that names its turn ran elsewhere and is only counted for this thread, whose own turn may still wait for its row.
+    if (turnId !== undefined) return {};
     const entry = ended.get(threadId);
     if (!entry) return {};
     ended.delete(threadId);

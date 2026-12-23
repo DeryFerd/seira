@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import type { PlannedTask } from "../subagent-groups/plan.ts";
+import type { ModelGrant, PlannedTask } from "../subagent-groups/plan.ts";
 import { groupStore, planDigest, type SubagentGroup } from "../subagent-groups/store.ts";
 
 export function runningGroups(dataDir: () => string) {
@@ -12,11 +12,12 @@ export function runningGroups(dataDir: () => string) {
     const db = new DatabaseSync(join(dataDir(), "runtime.db"));
     try { db.exec("PRAGMA busy_timeout = 5000"); return use(groupStore(db, (run) => run())); } finally { db.close(); }
   }
-  function running(chat: SubagentGroup["chat"], approvedBy: string, more: Partial<PlannedTask> = {}): string {
+  /** With `allows` null, what this person chose in the server stays as it is. */
+  function running(chat: SubagentGroup["chat"], approvedBy: string, more: Partial<PlannedTask> = {}, allows: ModelGrant[] | null = [{ instanceId: "claude" }]): string {
     const plan: PlannedTask = { id: "a", title: "Task a", instructions: "Look.", job: "research", access: "none", writes: [], after: [], selection: { instanceId: "claude", model: "not-offered" }, approvalMode: "ask", skipped: [], ...more };
     const limits = { group: 1, taskMs: 3_600_000, groupMs: 3_600_000 }, now = Date.now(), id = randomUUID();
     groups((store) => {
-      store.grants.set(approvedBy, [{ instanceId: "claude" }]);
+      if (allows) store.grants.set(approvedBy, allows);
       store.insert({ version: 1, id, chat, phase: "running", limits, digest: planDigest([plan], limits), createdAt: now, approvedAt: now, approvedBy, deadlineAt: now + limits.groupMs, tasks: [{ plan, status: "queued", starts: 0 }] });
     });
     return id;

@@ -4,19 +4,23 @@ import { atLeast } from "../../shared/bot-access.ts";
 import type { ApprovalMode } from "../../shared/approval-mode.ts";
 import { allowedScopes, type SignInAllowList } from "../account-signin.ts";
 import type { Viewer, VisibleSet } from "../bot-visibility.ts";
-import { OWN_SERVER_LENDER, lendingPerson, lendingPersonKey, personKey, type OwnServer } from "../person-key.ts";
+import { OWN_SERVER_LENDER, lendingPerson, lendingPersonKey, personKey, type DeviceSession, type OwnServer } from "../person-key.ts";
 import type { RequestAuth } from "../request-auth.ts";
 import type { PublicSession } from "../sessions.ts";
 import type { BotRecord, Store } from "../store.ts";
 import type { GroupAuthority } from "../subagent-groups/plan.ts";
 import { LOCAL_APPROVER, type SubagentGroup } from "../subagent-groups/store.ts";
+import type { UsageTrigger } from "../usage-ledger.ts";
 
 type Chat = SubagentGroup["chat"];
+
+/** What a person's key is read from: a request of a signed-in device, or that device as the list of sessions has it. */
+export type DeviceAuth = Pick<RequestAuth & { kind: "session" }, "kind" | "scopes"> & { session: DeviceSession };
 
 export interface GroupPersonDeps {
   /** A server of one person's own, else null. */
   ownServer(): OwnServer;
-  personOf(auth: RequestAuth & { kind: "session" }): string;
+  personOf(auth: DeviceAuth): string;
   /** Whether this session is still signed in. */
   live(sessionId: string): boolean;
 }
@@ -37,7 +41,7 @@ export const groupKeysOf = (own: OwnServer): string => (own ? `own:${own.admin =
  * devices are one person, and any other device is a person of its own. Where several people come, a device paired without
  * an address could be anyone's, so there each is a person of its own. */
 export function createGroupPerson(deps: GroupPersonDeps) {
-  return (auth: RequestAuth): string | null => {
+  return (auth: (RequestAuth & { kind: "loopback" }) | DeviceAuth): string | null => {
     if (auth.kind === "loopback" ? auth.trust === "service" : auth.session.token) return null;
     if (auth.kind === "loopback") return LOCAL_APPROVER;
     if (!deps.live(auth.session.id)) return null;
@@ -109,6 +113,25 @@ export function createGroupPeople(deps: GroupPeopleDeps) {
     if (scopes.includes("admin")) return { kind: "all" };
     const email = listed ?? devices[0]?.email;
     return scopes.length ? { kind: "member", ...(email ? { email } : {}) } : null;
+  };
+}
+
+/** Whom the usage of a task is counted for, by the key that approved its group: what a turn of that person's own is counted
+ * for. A key stands for the same devices here as at the approval, because the same function made it. */
+export function createGroupPayer(deps: GroupPersonDeps & Pick<GroupPeopleDeps, "cloudOwner" | "team" | "sessions" | "signIn">) {
+  const personOf = createGroupPerson(deps);
+  return (approvedBy: string): UsageTrigger => {
+    // On a server of one person's own this one key stands for all their full-access devices and for the server's own computer.
+    // Which of them approved is not stored, so the row says "owner", also where a turn from their phone has the phone's name.
+    if (approvedBy === LOCAL_APPROVER) return { kind: "owner" };
+    // Devices of one person share a key: the one with an address names them best, then the one in use.
+    const [device] = deps.sessions().filter((session) => personOf({ kind: "session", scopes: session.scopes, session }) === approvedBy)
+      .sort((one, other) => Number(Boolean(other.email)) - Number(Boolean(one.email)) || other.lastSeenAt - one.lastSeenAt);
+    if (!device && approvedBy === deps.cloudOwner) return { kind: "owner" };
+    const { admins, members } = deps.signIn();
+    // Someone who signed out meanwhile is still named by the address that lets them in.
+    const email = device?.email ?? [...(deps.team() ?? []).map((member) => member.email), ...admins, ...members].find((entry) => !entry.startsWith("@") && personKey({ id: "", email: entry }) === approvedBy);
+    return { kind: "user", ...(email ? { email } : {}), ...(device ? { label: device.label } : {}) };
   };
 }
 

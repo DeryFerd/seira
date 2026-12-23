@@ -105,7 +105,7 @@ function runner(engine: Engine, instance: ProviderInstance, more: Partial<TaskRu
   const holds: GroupWorkspaces["holds"] = (groupId, open, plan) => { plans.push(plan); return workspaces.holds(groupId, open, plan); };
   const { run } = createTaskRunner({
     registry, current: async () => ({ engines: subagentEngines(described, registry), authority: { models: [{ instanceId: "one" }], approvalMode: "full", mayWrite: true } }),
-    folder: () => folder, workspaces: { ...workspaces, holds }, log: () => {}, ...more,
+    folder: () => folder, workspaces: { ...workspaces, holds }, spending: { start: () => ({ ok: true, count: () => {} }) }, log: () => {}, ...more,
   });
   return {
     answers, plans,

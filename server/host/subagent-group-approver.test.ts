@@ -1,10 +1,11 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import type { RequestAuth } from "../request-auth.ts";
 import type { VisibleSet } from "../bot-visibility.ts";
 import { personKey } from "../person-key.ts";
 import type { PublicSession } from "../sessions.ts";
-import { createGroupApprover, createGroupChatOwner, createGroupPeople, createGroupPerson, createGroupStanding, createOnlyGroups, groupKeysOf, type GroupApproverDeps, type GroupPeopleDeps, type GroupPersonDeps, type GroupStandingDeps } from "./subagent-group-approver.ts";
+import { LOCAL_APPROVER } from "../subagent-groups/store.ts";
+import { createGroupApprover, createGroupChatOwner, createGroupPayer, createGroupPeople, createGroupPerson, createGroupStanding, createOnlyGroups, groupKeysOf, type GroupApproverDeps, type GroupPeopleDeps, type GroupPersonDeps, type GroupStandingDeps } from "./subagent-group-approver.ts";
 
 const group = { id: "g", chat: { botId: "b", threadId: "t" } };
 const session = (id: string, more: { admin?: true; token?: true } = {}) => ({
@@ -42,6 +43,48 @@ it("is one person on every full-access device of a server of their own, and only
   expect([session("tablet"), signedIn("bo@acme.test")].map((auth) => key(auth))).toEqual(["tablet", "bo@acme.test"]);
   expect([session("phone", { admin: true }), signedIn("ada@acme.test"), HERE].map((auth) => key(auth, { ownServer: () => null }))).toEqual(["phone", "ada@acme.test", "owner"]);
   expect(key(session("phone", { admin: true }), { live: () => false }), "a session that ended").toBeNull();
+});
+
+describe("the payer", () => {
+  const phone = { id: "phone", label: "Phone", scopes: ["admin", "client"], lastSeenAt: 9 }, tablet = { id: "tablet", label: "Tablet", scopes: ["client"], lastSeenAt: 1 };
+  const laptop = { ...phone, id: "laptop", label: "Laptop", email: "ada@acme.test", lastSeenAt: 2 }, desk = { ...laptop, id: "desk", label: "Desk", lastSeenAt: 5 };
+  const bo = { ...tablet, id: "bo", label: "Bo’s phone", email: "bo@acme.test" };
+  const sees = (sessions: object[], over: Partial<Parameters<typeof createGroupPayer>[0]> = {}) => {
+    const deps = { ownServer: () => null, live: () => true, personOf: ({ session: one }) => personKey(one), team: () => null, sessions: () => sessions as PublicSession[], signIn: () => ({ admins: [], members: [] }), ...over } satisfies Parameters<typeof createGroupPayer>[0];
+    const payer = createGroupPayer(deps), key = createGroupPerson(deps);
+    /** What a task that this device approves is counted for. */
+    return { payer, approvedOn: (one: { scopes: string[] }) => payer(key({ kind: "session", via: "bearer", scopes: one.scopes, session: one } as unknown as RequestAuth)!) };
+  };
+
+  it("is the person of the device that approved, named as a turn of theirs is", () => {
+    const { approvedOn, payer } = sees([phone, tablet, laptop, desk, bo]);
+    expect([phone, tablet, bo].map(approvedOn)).toEqual([{ kind: "user", label: "Phone" }, { kind: "user", label: "Tablet" }, { kind: "user", email: "bo@acme.test", label: "Bo’s phone" }]);
+    expect([laptop, desk].map(approvedOn), "one person on two devices").toEqual(Array(2).fill({ kind: "user", email: "ada@acme.test", label: "Desk" }));
+    expect(payer("p_gone"), "somebody unknown is a person, never the owner").toEqual({ kind: "user" });
+  });
+
+  it("is only the owner on a server of one person's own, whose key says nothing of the device", () => {
+    const { approvedOn, payer } = sees([phone, tablet, laptop], { ownServer: () => ({ admin: "ada@acme.test" }) });
+    expect([phone, laptop, tablet].map(approvedOn)).toEqual([{ kind: "owner" }, { kind: "owner" }, { kind: "user", label: "Tablet" }]);
+    expect(payer(LOCAL_APPROVER)).toEqual({ kind: "owner" });
+  });
+
+  it("is the owner of a personal Cloud on any of their devices, and still the owner without one", () => {
+    const cloud = { cloudOwner: "p_owner", personOf: ({ scopes, session: one }: { scopes: readonly string[]; session: { id: string; email?: string } }) => (scopes.includes("admin") ? "p_owner" : personKey(one)) };
+    expect(sees([phone, tablet], cloud).approvedOn(phone)).toEqual({ kind: "user", label: "Phone" });
+    expect(sees([phone, desk, laptop], cloud).approvedOn(phone), "the address first, then the device in use").toEqual({ kind: "user", email: "ada@acme.test", label: "Desk" });
+    expect(sees([tablet], cloud).payer("p_owner")).toEqual({ kind: "owner" });
+  });
+
+  it("is still named after a sign-out, by the team or the sign-in list", () => {
+    const lists = { signIn: () => ({ admins: ["@acme.test"], members: ["bo@acme.test"] }) }, team = { team: () => [{ email: "bo@acme.test", role: "member" }] };
+    for (const over of [lists, team]) expect(sees([], over).payer(personKey(bo))).toEqual({ kind: "user", email: "bo@acme.test" });
+  });
+
+  it("is never named after a script's token", () => {
+    const script = { ...phone, token: true };
+    expect(sees([script]).payer(personKey(script))).toEqual({ kind: "user" });
+  });
 });
 
 it("has keys that stand for someone else once the server gets other people, or another admin", () => {

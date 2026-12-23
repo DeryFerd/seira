@@ -48,6 +48,13 @@ describe("the record of annoyed messages", () => {
     }
   });
 
+  it("does not count a message for a task of a subagent group, which ran beside the chat", async () => {
+    await turn(0, 1);
+    await turn(2, 3, { model: "gpt-6.3-astra", groupTask: true });
+    await say(4, "no, not that");
+    expect((await view()).models.map(({ label, messages }) => [label, messages])).toEqual([["claude-opus-5-5", 1]]);
+  });
+
   it("counts a message for the turn before it, not the one it starts", async () => {
     await turn(0, 1);
     await say(2, "no, not that");

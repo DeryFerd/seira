@@ -86,7 +86,7 @@ const answers = (text: string) => (_turn: SendTurnInput, say: (event: Said) => v
 };
 const runnerFor = (adapter: ProviderAdapter | null, more: Partial<TaskRunnerOptions> = {}, engines = [engine()], authority = allowed) => createTaskRunner({
   registry: { get: (id) => id === "one" && adapter ? { adapter } as ProviderInstance : null },
-  current: async () => ({ engines, authority }), folder: () => folder, workspaces, log: () => {}, ...more,
+  current: async () => ({ engines, authority }), folder: () => folder, workspaces, spending: { start: () => ({ ok: true, count: () => {} }) }, log: () => {}, ...more,
 });
 
 describe("running a task that changes no files", () => {
@@ -313,6 +313,18 @@ describe("a run that does not work out", () => {
     await vi.waitFor(() => expect(waits).toBe(true));
     abort.abort();
     expect(await result).toMatchObject({ ok: false });
+    expect(one.turns).toEqual([]);
+  });
+
+  it("asks for the spending limits last, right before the turn, and sends none that they refuse", async () => {
+    const one = played(answers("No."));
+    const order: string[] = [];
+    const run = taskRun(task());
+    const start = vi.fn(() => { order.push("limits"); return { ok: false as const, text: "Not started: too much." }; });
+    const current = async () => { order.push("current"); return { engines: [engine()], authority: allowed }; };
+    expect(await runnerFor(one.adapter, { current, spending: { start } }).run(run)).toEqual({ ok: false, outcome: "refused", text: "Not started: too much." });
+    expect(order).toEqual(["current", "limits"]);
+    expect(start).toHaveBeenCalledWith(run);
     expect(one.turns).toEqual([]);
   });
 

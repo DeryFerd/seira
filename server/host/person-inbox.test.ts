@@ -192,10 +192,32 @@ describe("asks routed to a person", () => {
     expect(f.lines(inbox.threadId)[0]).toMatchObject({ inbox: { kind: "ask", from: { name: "Scout" }, origin: { threadId: "ben-private" } } });
   });
 
+  it("brings a result to the person it names, not to the bot's owner, and to nobody who may not see the chat", () => {
+    const f = fixture();
+    f.bots.find((bot) => bot.id === "reporter")!.tasks.push({ threadId: "rep-shared", title: "Weekly numbers" });
+    const result: Notification = { kind: "done", botId: "reporter", botName: "Reporter", threadId: "rep-shared", title: "Reporter finished", body: "2 of 2 tasks are done." };
+    expect(f.team.route(result, { routine: true, person: key(CLEO.email) })).toMatchObject({ kind: "done", threadId: f.inboxOf(CLEO).threadId, forPerson: key(CLEO.email) });
+    expect(f.lines(f.inboxOf(CLEO).threadId)).toEqual([expect.objectContaining({ text: "2 of 2 tasks are done.", inbox: expect.objectContaining({ kind: "result" }) })]);
+    expect(f.team.route({ ...result, botId: "scout", threadId: "ben-private" }, { routine: true, person: key(CLEO.email) })).toBeNull();
+    expect(f.lines(f.inboxOf(CLEO).threadId)).toHaveLength(1);
+    expect(f.team.inbox.home(key(BEN.email)) && f.lines(f.inboxOf(BEN).threadId)).toEqual([]);
+  });
+
+  it("sends a result only to the person it names when they have no inbox", () => {
+    const f = fixture();
+    f.bots.splice(0, f.bots.length, ...f.bots.filter((bot) => bot.id === "reporter"));
+    expect(f.team.inbox.home(key(CLEO.email))).toBeNull();
+    const result: Notification = { kind: "done", botId: "reporter", botName: "Reporter", threadId: "rep-main", title: "Reporter finished", body: "2 of 2 tasks are done." };
+    expect(f.team.route(result, { routine: true, person: key(CLEO.email) })).toEqual({ ...result, forPerson: key(CLEO.email) });
+    expect(f.notified).toEqual([]);
+  });
+
   it("does nothing off a team", () => {
     const f = fixture({ team: false });
     const one = ask("reporter", "Reporter", "rep-main");
     expect(f.team.route(one)).toBe(one);
+    const result: Notification = { ...one, kind: "done" };
+    expect(f.team.route(result, { routine: true, person: "p_owner" })).toBe(result);
   });
 });
 

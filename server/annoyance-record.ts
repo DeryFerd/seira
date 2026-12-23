@@ -110,8 +110,8 @@ export async function annoyanceView(dataDir: string, range: { from: Date; to: Da
   const asked = new Set(rows.map((row) => row.threadId));
   const turns = new Map<string, { start: number; row: UsageRow }[]>();
   for (const row of rows.length ? await ledgerRows(dataDir, range.from.getTime() - BEFORE_MS, range.to.getTime() + AFTER_MS) : []) {
-    // Only a real turn has an id and a start: a helper's job or a cache read has neither.
-    if (!row.turnId || !row.startedAt || row.trigger.kind === "helper" || !asked.has(row.threadId)) continue;
+    // Only a real turn has an id and a start: a helper's job or a cache read has neither. A task of a subagent group did not answer in the chat.
+    if (!row.turnId || !row.startedAt || row.groupTask || row.trigger.kind === "helper" || !asked.has(row.threadId)) continue;
     const list = turns.get(row.threadId) ?? [];
     list.push({ start: Date.parse(row.startedAt), row });
     turns.set(row.threadId, list);

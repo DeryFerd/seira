@@ -42,6 +42,7 @@ export interface GroupResult {
   deliveryId: string;
   groupId: string;
   chat: SubagentGroup["chat"];
+  approvedBy?: string;
   /** In the proposal's order, whatever order they ended in. */
   tasks: TaskReport[];
 }
@@ -303,7 +304,7 @@ export function createGroupScheduler({ store, runner, held = () => false, now = 
   async function deliver(group: SubagentGroup): Promise<void> {
     delivering.add(group.id);
     try {
-      await runner.deliver({ deliveryId: `subagent-group:${group.id}`, groupId: group.id, chat: group.chat, tasks: group.tasks.map(report) });
+      await runner.deliver({ deliveryId: `subagent-group:${group.id}`, groupId: group.id, chat: group.chat, ...(group.approvedBy === undefined ? {} : { approvedBy: group.approvedBy }), tasks: group.tasks.map(report) });
       store.change(group.id, (current) => { current.phase = "delivered"; return true; });
       untidy = true;
     } catch (error) {
