@@ -220,7 +220,8 @@ export function redactSecretsInText(text: string): string {
   if (text.length > REDACT_SCAN_LIMIT) return maskOversize(text);
   // Held values first: a short one-time code is still a secret.
   const held = scrubHeldSecrets(text);
-  if (held.length < 8) return held;
+  // Always run the full redaction: a text shorter than 8 chars can still hold
+  // a key=secret, bearer token, or URL userinfo that must be masked.
   return redactWithinLimit(held);
 }
 

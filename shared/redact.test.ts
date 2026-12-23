@@ -77,6 +77,15 @@ describe("redactSecretsInText coverage", () => {
     expect(redactSecretsInText(text)).toBe(text);
   });
 
+  it("still redacts credential shapes in short text under 8 chars", () => {
+    // Short text used to skip redactWithinLimit entirely and pass secrets through.
+    expect(redactSecretsInText("token=abcdefgh")).toBe("token=«redacted 8 chars»");
+    expect(redactSecretsInText("api_key=abc")).toBe("api_key=«redacted 3 chars»");
+    expect(redactSecretsInText("Bearer abcdefghijklmnop")).toBe("Bearer «redacted 16 chars»");
+    expect(redactSecretsInText("https://u:pw123456@h.test/")).toBe("https://u:«redacted 8 chars»@h.test/");
+    expect(redactSecretsInText("--token abcdefg")).toBe("--token «redacted 7 chars»");
+  });
+
   it("masks the password in a url and leaves a url without one", () => {
     expect(redactSecretsInText("redis://:S3cr3tP4ss@10.213.7.3:6379/0")).toBe("redis://:«redacted 10 chars»@10.213.7.3:6379/0");
     expect(redactSecretsInText("mongodb://admin:p@ss1234@db.example.test/app")).toBe("mongodb://admin:«redacted 8 chars»@db.example.test/app");
