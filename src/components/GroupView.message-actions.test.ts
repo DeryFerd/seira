@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Group, Message } from "@/state/store";
 
-const fixture = vi.hoisted(() => ({ dispatch: vi.fn(), canWrite: true as boolean | null, config: null as { tts: { configured: boolean; ready: boolean; voice: string } } | null }));
+const fixture = vi.hoisted(() => ({ dispatch: vi.fn(), draft: vi.fn(), canWrite: true as boolean | null, config: null as { tts: { configured: boolean; ready: boolean; voice: string } } | null }));
 vi.mock("@/state/store", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/state/store")>();
   return { ...original, useStore: () => ({
@@ -19,8 +19,9 @@ vi.mock("./DesktopCapabilities", async (importOriginal) => ({
   useDesktopCapabilities: () => ({ capabilities: { dictation: { available: false }, host: { packaged: true, platform: "other" }, localComputer: { available: false, reasonCode: "x", message: "" } }, ready: true }),
   useCaptionChrome: () => ({}),
 }));
+vi.mock("@/lib/drafts", async (importOriginal) => ({ ...await importOriginal<typeof import("@/lib/drafts")>(), appendComposerDraft: fixture.draft }));
 vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
-vi.mock("@/lib/cloud-guest", () => ({ useCanWriteIn: () => fixture.canWrite, useReactor: () => "user" }));
+vi.mock("@/lib/cloud-guest", () => ({ useCanWriteIn: () => fixture.canWrite, useReactor: () => "user", readViewer: async () => ({ kind: "loopback" }) }));
 
 const { Transcript } = await import("./GroupView");
 const { MessageBoundary } = await import("./ChatView");
@@ -136,6 +137,26 @@ describe("room message actions", () => {
     expect(menuItems({ ...room, messages: [{ ...finished, turnTerminal: undefined }] })).not.toContain("Draw as workflow");
     flushSync(() => root.render(createElement("div")));
     expect(menuItems({ ...room, working: true, messages: [finished] })).not.toContain("Draw as workflow");
+  });
+
+  it("continues in a new chat with the bot, with the viewer's own request in its message box, and sends nothing", async () => {
+    vi.unstubAllGlobals();
+    const messages = [text("u", "user", "@Lead turn on the browser"), text("a", "bot", "Ask me in my own chat")];
+    const open = (group: Group, bot: Bot = lead) => {
+      flushSync(() => root.render(createElement("div")));
+      flushSync(() => root.render(createElement(Transcript, { group, members: [bot], locale: "en", messages, transcript: messages, onReply: () => {} })));
+      flushSync(() => [...host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')].at(-1)!.click());
+      return [...host.querySelectorAll<HTMLButtonElement>("[role=menuitem]")].find((item) => item.textContent === "Continue in direct chat");
+    };
+    flushSync(() => open({ ...room, messages })!.click());
+    await vi.waitFor(() => expect(fixture.dispatch).toHaveBeenCalledOnce());
+    const action = fixture.dispatch.mock.calls[0]![0];
+    expect(action).toMatchObject({ type: "newTask", botId: "lead" });
+    expect(fixture.draft).not.toHaveBeenCalled();
+    action.onCreated("new-thread");
+    expect(fixture.draft.mock.calls).toEqual([["bot:lead:new-thread", "turn on the browser"]]);
+    expect(open({ ...room, dm: true, messages } as Group)).toBeUndefined();
+    expect(open({ ...room, messages }, { ...lead, yourAccess: "view" } as Bot)).toBeUndefined();
   });
 
   it("copies a person's message and folds a long one", () => {

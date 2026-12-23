@@ -8,6 +8,10 @@ const read = (fresh = false) => {
   return session;
 };
 
+/** Who is looking at this page now; null when it could not be read. Security: asked each time, since another tab can sign
+ * someone else in without a reload here. */
+export const readViewer = (): Promise<SessionState | null> => readSessionState().catch(() => null);
+
 export function canWriteIn(state: SessionState | null, threadId: string): boolean {
   if (state?.kind !== "session" || !state.cloudGuest) return true;
   return state.openedThreads?.includes(threadId) === true;

@@ -75,6 +75,9 @@ opening the website.
   person's chat; what a group chat decides never reaches your private chat. You can open, edit and delete what a bot
   remembers about you (the bot panel's What it remembers, `/api/bots/<bot>/memory/mine`); nobody else can. "About you" is yours alone: `GET`/`PUT /api/me`
   (the app's Profile on a team), read into your own conversations only.
+- **From a group chat to your own.** Continue in direct chat, in the menu of a bot's message in a group chat, opens a new
+  conversation of your own with that bot. If the request before that message is one you typed, it goes in the message box. Nobody
+  else's words, no routine's, no reply and no file go along, and nothing is sent until you send it (`src/lib/room-direct-chat.ts`).
 - **Profile.** "You" is the person signed in: your own name, picture and About you (`people/<person>/profile.json` and
   `about.json`, `GET`/`PUT /api/me`), with the address of your verified sign-in, which nothing here changes. Settings → You and your bots → About
   you saves yours only (an older app's `PUT /api/config` `profile` lands on the caller's own too), and `GET
