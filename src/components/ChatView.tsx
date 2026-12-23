@@ -1,6 +1,6 @@
 import { createContext, memo, use, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch } from "react";
 import { useAdvancedMode } from "@/lib/interface-mode";
-import { usePanelLayout } from "@/lib/panel-layout"; import { PanelPaneToolbar } from "./panel/PanelPaneToolbar"; import { PersonTurnHead } from "./panel/PersonTurnHead";
+import { usePanelLayout } from "@/lib/panel-layout"; import { PanelPaneToolbar } from "./panel/PanelPaneToolbar"; import { PersonTurnHead } from "./panel/PersonTurnHead"; import { NeedsYouDock } from "./panel/PanelNeedsYou";
 import { PHONE_LAYOUT, useMediaQuery } from "@/lib/use-media-query";
 import { ThreadLinkContext } from "@/components/ThreadLinkMenu";
 import { useShowThreads } from "@/lib/thread-preferences";
@@ -60,7 +60,7 @@ import { userBubbleStyle } from "@/lib/user-bubble-tone";
 import { ToolActivity } from "./ToolActivity";
 import { DataResultChip } from "./DataResultChip"; import { PublishedPageCard } from "./PublishedPageCard"; import { TemplateChatCard } from "./TemplateCard"; import { PublishedSiteCards } from "./published-apps/PublishedSiteCards";
 import { ThreadRefText } from "./ThreadRefs"; import { WatchScreenButton } from "./WatchScreenButton";
-import { optionsCardRow } from "./OptionsCardRow";
+import { dockedCardId, optionsCardRow } from "./OptionsCardRow";
 import { MessageBoundary } from "./MessageBoundary";
 import { RichMessageRow, UserLineNote, richRowKind } from "./RichMessageRow"; import { TodoChips, useTodoChips } from "./todo/TodoChips"; import { SetupOffer } from "./SetupOffer"; import { SavedStepsChip } from "./SavedStepsChip";
 import { Composer } from "./Composer"; import { FailedTurnRow } from "./FailedTurnRow";
@@ -604,7 +604,7 @@ const MessagesList = memo(function MessagesList({
               if (m.tool && failedTurnCause(m.tool.name) !== null) {
                 return (
                   <FailedTurnRow
-                    tool={m.tool} messageAt={m.at} needsYou={m.id === lookups.retryableId}
+                    tool={m.tool} messageAt={m.at} messageId={m.id} needsYou={m.id === lookups.retryableId}
                     engine={engine}
                     botId={botId}
                     threadId={threadId}
@@ -684,6 +684,7 @@ export const ChatView = memo(function ChatView({ bot: profile, inForkPanel = fal
   useEffect(() => setRenaming(false), [bot.threadId]);
   const renameBot = renameBotWith(bot, dispatch);
   const canWrite = useCanWriteIn(bot.threadId, bot.yourAccess);
+  const [needsYouDock, setNeedsYouDock] = useState<HTMLElement | null>(null);
   const panelLayout = usePanelLayout(), modelInComposer = panelLayout && canWrite !== false && !bot.awaitingThreadSnapshot;
   const modelPicker = !phone && <ModelPicker key={bot.threadId} bot={bot} threadId={bot.threadId} chip={modelInComposer} />;
 
@@ -698,6 +699,7 @@ export const ChatView = memo(function ChatView({ bot: profile, inForkPanel = fal
   const { messages: allMessages, activeLeafId } = bot;
   const messages = useMemo(() => visibleMessages({ messages: allMessages, activeLeafId }), [allMessages, activeLeafId]);
   const lookups = useMemo(() => transcriptLookups(allMessages, messages), [allMessages, messages]);
+  const docked = useMemo(() => ({ slot: needsYouDock, cardId: dockedCardId(messages, lookups.retryableId) }), [needsYouDock, messages, lookups.retryableId]);
   const liveTools = useLiveToolIds(messages, bot);
   const recordedRun = useMemo(() => runSteps(messages, liveTools), [messages, liveTools]);
   const recordedRunCounts = runSummary(recordedRun);
@@ -1016,7 +1018,7 @@ export const ChatView = memo(function ChatView({ bot: profile, inForkPanel = fal
             <div ref={topSentinelRef} className="h-2 w-full pointer-events-none" aria-hidden="true" />
           ) : null}
           {windowedMessages.length === 0 && !bot.busy && !inForkPanel && <EmptyChat bot={bot} />}
-          <ChatRowsContext.Provider value={rows}><TeamMemorySavesContext value={savesToTeamMemory(bot, Boolean(team))}><LiveToolsContext value={liveTools}><ChatBusyContext value={busy}><PagePaneContext value={pagePane}>
+          <ChatRowsContext.Provider value={rows}><TeamMemorySavesContext value={savesToTeamMemory(bot, Boolean(team))}><LiveToolsContext value={liveTools}><ChatBusyContext value={busy}><PagePaneContext value={pagePane}><NeedsYouDock value={docked}>
             <MessagesList
               messages={windowedMessages}
               transcript={messages}
@@ -1037,7 +1039,7 @@ export const ChatView = memo(function ChatView({ bot: profile, inForkPanel = fal
               onRegenerate={regenerate}
               onReply={selectReply}
             />
-          </PagePaneContext></ChatBusyContext></LiveToolsContext></TeamMemorySavesContext></ChatRowsContext.Provider>
+          </NeedsYouDock></PagePaneContext></ChatBusyContext></LiveToolsContext></TeamMemorySavesContext></ChatRowsContext.Provider>
           {stopNoticeDue(messages, stoppedAt, busy) && <CancelledTurnRow name={PERSON_STOPPED_TURN_NAME} />}
           {advanced && !bot.busy && laterCount === 0 && showRunCard && showRun(recordedRun) && (
             <VerifyCard
@@ -1095,6 +1097,7 @@ export const ChatView = memo(function ChatView({ bot: profile, inForkPanel = fal
         </div>
       )}
       {!state.config?.macAppStore && <LiveCallBar bot={bot} />}
+      <div ref={setNeedsYouDock} data-needs-you-dock="" className="px-5 not-empty:pb-2" />
       {canWrite === false ? (
         <NewConversationInstead bot={bot} onNew={() => dispatch({ type: "newTask", botId: bot.id })} />
       ) : (
