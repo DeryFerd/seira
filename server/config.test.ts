@@ -242,6 +242,7 @@ describe("configuration boundaries", () => {
       expect(() => parseConfigPatch({ imageGen: { provider: "custom", customModel: pasted } })).toThrow("API key");
     }
     expect(parseConfigPatch({ imageGen: { primary: { provider: "openrouter", model: "openai/gpt-image-2" } } }).imageGen).toEqual({ primary: { provider: "openrouter", model: "openai/gpt-image-2" } });
+    expect(parseConfigPatch({ imageGen: { customEditsUrl: "http://127.0.0.1:4000/v1/" } }).imageGen).toEqual({ customEditsUrl: "http://127.0.0.1:4000/v1" });
     expect(() => parseConfigPatch({ imageGen: { customUrl: "https://user:secret@router.example/v1" } })).toThrow("customUrl");
     const childEnv = { SEIRA_CUSTOM_IMAGE_KEY: "must-not-reach-bot" };
     stripWorkspaceCredentialEnv(childEnv);
@@ -777,6 +778,30 @@ describe("a config.json saved with a byte order mark", () => {
         mcpServers: { notes: { command: "npx", args: ["notes-mcp"] } },
         budgets: { monthlyUsd: 25, warnAtPercent: 70 },
       });
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+
+  it("forgets the yes to image edits once the Custom address changes, also after going back to it", () => {
+    const path = join(DATA_DIR, "config.json");
+    const [first, second] = ["http://127.0.0.1:4000/v1", "http://127.0.0.1:4001/v1"];
+    const edits = () => loadConfig().imageGen?.customEditsUrl;
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ imageGen: { customUrl: `${first}/` } }));
+    try {
+      saveConfig({ imageGen: { customEditsUrl: first } });
+      expect(edits()).toBe(first);
+      saveConfig({ imageGen: { maxPerTurn: 2 } });
+      expect(edits()).toBe(first);
+      for (const customUrl of [second, ""]) {
+        saveConfig({ imageGen: { customUrl: first, customEditsUrl: first } });
+        saveConfig({ imageGen: { customUrl } });
+        saveConfig({ imageGen: { customUrl: first } });
+        expect(edits()).toBeUndefined();
+      }
+      saveConfig({ imageGen: { customEditsUrl: second } });
+      expect(edits()).toBeUndefined();
     } finally {
       rmSync(path, { force: true });
     }
