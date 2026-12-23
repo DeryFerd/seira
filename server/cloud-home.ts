@@ -186,12 +186,14 @@ function createClockAnchor(startedAt: number, startedMono: number) {
   return {
     get startedAt() { return startedAt; },
     get startedMono() { return startedMono; },
-    /** False for the request that finds a break; the anchors then already hold the present. */
+    /** True for every request. After a clock break (NTP step or suspend/resume),
+     * the anchors move to the present so the next request is judged on the new
+     * anchors, and the request that found the break is still served. */
     check(wall: number, mono: number): boolean {
       if (clockContinuous(wall, mono, startedAt, startedMono)) return true;
       startedAt = wall;
       startedMono = mono;
-      return false;
+      return true;
     },
   };
 }
