@@ -6,7 +6,7 @@ import { PASS, type RouteContext } from "./table.ts";
 
 const session = (extra: object = {}, scopes = ["admin", "client"]) => ({ kind: "session", via: "cookie", scopes, session: { id: "s1", scopes, ...extra } }) as unknown as RequestAuth;
 
-async function ask(method: string, auth: RequestAuth, body: unknown = { on: true }, { key = true, admin = undefined as string | null | undefined, there = true, status = { key: true, ready: true, everyBotBoxed: true } as object } = {}) {
+async function ask(method: string, auth: RequestAuth, body: unknown = { on: true }, { key = true, admin = undefined as string | null | undefined, there = true, status = { key: true, ready: true, everyBotBoxed: true } as object | null } = {}) {
   const handoff = { status: vi.fn(() => status), ownerEmail: vi.fn(() => (key ? "ada@example.test" : null)), turnOn: vi.fn(() => status), turnOff: vi.fn(() => status) };
   const audit = vi.fn(), json = vi.fn();
   const out = await createOwnerHandoffRoutes({ handoff: there ? handoff as never : null, ownHome: { owner: () => admin !== undefined, ownServer: () => (admin === undefined ? null : { admin }) }, audit })({
@@ -63,6 +63,13 @@ describe("who may turn the owner hand-off on", () => {
     });
   }
 
+  it("only for the key that the person looked at", async () => {
+    const late = await ask("POST", owner, { on: true, acceptBotsOutsideBox: true, forKey: "before" }, { status: null });
+    expect(late.status).toBe(409);
+    expect(late.handoff.turnOn).toHaveBeenCalledWith({ acceptBotsOutsideBox: true, forKey: "before" });
+    expect(late.audit).not.toHaveBeenCalled();
+  });
+
   it("shows the state only to a signed-in admin", async () => {
     expect((await ask("GET", owner)).status).toBe(200);
     for (const auth of [session({ email: "ada@example.test" }, ["client"]), { kind: "loopback", scopes: ["admin", "client"] } as RequestAuth]) expect((await ask("GET", auth)).status).toBe(403);
@@ -76,7 +83,7 @@ describe("who may turn the owner hand-off on", () => {
   });
 
   it("refuses a body that does not say, and a server without a key", async () => {
-    for (const body of [null, {}, { on: "true" }, { on: true, acceptBotsOutsideBox: 1 }]) expect((await ask("POST", owner, body)).status).toBe(400);
+    for (const body of [null, {}, { on: "true" }, { on: true, acceptBotsOutsideBox: 1 }, { on: true, forKey: 1 }]) expect((await ask("POST", owner, body)).status).toBe(400);
     expect((await ask("POST", owner, { on: true }, { key: false })).status).toBe(409);
   });
 
