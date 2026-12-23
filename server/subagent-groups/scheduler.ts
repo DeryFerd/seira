@@ -3,19 +3,16 @@ import { randomUUID } from "node:crypto";
 import type { HandoffPace } from "../handoff-ticks.ts";
 import { clip } from "../runtime/tree.ts";
 import type { PlannedTask } from "./plan.ts";
-import { endTask, ended, planDigest, settleGroup, type GroupStore, type GroupTask, type SubagentGroup } from "./store.ts";
+import { endTask, ended, planDigest, settleGroup, type GroupStore, type GroupTask, type PlanLimits, type SubagentGroup } from "./store.ts";
 
 const TEXT_MAX = 12_000;
 const PRUNE_AFTER_MS = 30 * 24 * 60 * 60_000;
 const PRUNE_EVERY_MS = 24 * 60 * 60_000;
 
-export interface GroupLimits {
-  /** Runs at once in one group, and in all groups of this server. */
-  group: number;
+/** The times count from a task's first start and from the group's approval, downtime included. */
+export interface GroupLimits extends PlanLimits {
+  /** Runs at once in all groups of this server. */
   server: number;
-  /** From a task's first start, and from the group's approval. Downtime counts. */
-  taskMs: number;
-  groupMs: number;
 }
 
 export const DEFAULT_GROUP_LIMITS: GroupLimits = { group: 3, server: 6, taskMs: 60 * 60_000, groupMs: 4 * 60 * 60_000 };
@@ -54,22 +51,40 @@ export interface GroupRunner {
   run(run: TaskRun): Promise<TaskRunResult>;
   /** Resolves when the result is stored in the chat. A rejection, or a restart before it resolved, delivers it again. */
   deliver(result: GroupResult): Promise<void>;
+  /** Tells the person that an open group of this chat can no longer be read. May come again, after a restart too.
+   * Resolves to "gone" when the chat is no longer there. */
+  unreadable(groupId: string, threadId: string): Promise<"told" | "gone">;
+  /** Removes what is stored for every group but these. */
+  clean(keep: readonly string[]): Promise<void>;
 }
 
-export type ApproveResult = { ok: true; duplicate: boolean } | { ok: false; reason: "unknown" | "unreadable" | "plan_changed" | "withdrawn" };
+export type ApproveResult = { ok: true; duplicate: boolean } | { ok: false; reason: "unknown" | "unreadable" | "plan_changed" | "withdrawn" | "held" };
 
 export interface GroupScheduler {
   /** Stores a plan for the person to look at. Starts nothing, and throws for tasks that `planGroup` would not return. */
   propose(chat: SubagentGroup["chat"], tasks: readonly PlannedTask[]): SubagentGroup;
   /** `digest` is that of the plan the person saw. Security invariant: only the person's own action may call this. */
   approve(id: string, digest: string): ApproveResult;
-  /** Ends one task, or without `taskId` the whole group, and returns whether that ended anything. A proposal ends only whole. */
+  /** Ends one task, or without `taskId` the whole group, and returns whether that ended anything. A proposal ends only whole.
+   * A run stops even when that cannot be stored: it is stored later, before anything else of the group. */
   cancel(id: string, taskId?: string): boolean;
+  /** Ends the running groups of these chats. With `gone`, the chats are no longer there: their proposals end too. */
+  cancelChats(of: (chat: SubagentGroup["chat"]) => boolean, options?: { gone?: boolean }): void;
+  /** Ends the tasks of running groups that match, and what waits for them. */
+  cancelTasks(of: (task: PlannedTask) => boolean): void;
+  /** Whether a group of this chat runs. */
+  runsIn(threadId: string): boolean;
   get(id: string): SubagentGroup | "unreadable" | undefined;
   /** For restarts, deadlines and deliveries to retry. Everything else moves on by itself. */
   tick(): void;
   pace(): Extract<HandoffPace, "parked" | "idle">;
-  /** Starts nothing more. The next start finds the runs that this cuts. */
+  /** Whether a run has not settled, or a delivery is under way. */
+  working(): boolean;
+  /** Whether a group still has something to run or to deliver. */
+  open(): boolean;
+  /** Stops every run and leaves its task as it is, for a later tick to treat as cut. Only for a server that is held. */
+  cut(): void;
+  /** Starts nothing more, and tries once more to store what is only in memory. The next start finds the runs that this cuts. */
   close(): void;
 }
 
@@ -77,6 +92,8 @@ export interface GroupSchedulerOptions {
   store: GroupStore;
   runner: GroupRunner;
   limits?: Partial<GroupLimits>;
+  /** True while this server may start no work: nothing is approved, started or delivered then. */
+  held?(): boolean;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -87,18 +104,33 @@ const report = ({ plan, status, outcome, skippedFor, text }: GroupTask): TaskRep
 const taskOf = (group: SubagentGroup, id: string) => group.tasks.find((task) => task.plan.id === id);
 const runKey = (groupId: string, taskId: string) => `${groupId}/${taskId}`;
 
+const isDue = (group: SubagentGroup, task: GroupTask, now: number) => now >= Math.min(group.deadlineAt!, task.deadlineAt ?? Infinity);
+
 function expire(group: SubagentGroup, now: number): boolean {
-  const due = group.tasks.filter((task) => !ended(task) && now >= Math.min(group.deadlineAt!, task.deadlineAt ?? Infinity));
+  const due = group.tasks.filter((task) => !ended(task) && isDue(group, task, now));
   for (const task of due) endTask(task, now, "failed", { outcome: "expired" });
   return due.length > 0;
 }
 
-export function createGroupScheduler({ store, runner, now = Date.now, log = (line) => console.error("subagent groups:", line), ...options }: GroupSchedulerOptions): GroupScheduler {
+/** Two schedulers of one store would each take the other's runs for cut ones. */
+const scheduled = new WeakSet<GroupStore>();
+
+export function createGroupScheduler({ store, runner, held = () => false, now = Date.now, log = (line) => console.error("subagent groups:", line), ...options }: GroupSchedulerOptions): GroupScheduler {
+  if (scheduled.has(store)) throw new Error("this store has a scheduler already");
+  scheduled.add(store);
   const limits: GroupLimits = { ...DEFAULT_GROUP_LIMITS, ...options.limits };
   /** Every run that has not settled, a cancelled one too: its engine may still be stopping. */
-  const runs = new Map<string, { groupId: string; taskId: string; abort: AbortController }>();
+  const runs = new Map<string, { groupId: string; taskId: string; abort: AbortController; cut?: true }>();
   const delivering = new Set<string>();
   const unreadable = new Set<string>();
+  /** Groups whose person was told, or is being told. */
+  const told = new Set<string>();
+  /** What the person stopped that is not stored yet: a task of the group, or null for all of it. */
+  const stops = new Map<string, Set<string | null>>();
+  /** What runs ended with that is not stored yet, by group and task. */
+  const results = new Map<string, Map<string, { at: number; result: TaskRunResult }>>();
+  let untidy = true;
+  let untidyBecause = "";
   let ticking = false;
   let closing = false;
   let prunedAt = -Infinity;
@@ -107,13 +139,37 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
     for (const run of runs.values()) if (run.groupId === groupId && which(run.taskId)) run.abort.abort();
   }
 
-  /** Every change to a running group: written first, then the runs it ended are aborted. */
+  const isStopped = (groupId: string, taskId: string) => [null, taskId].some((one) => stops.get(groupId)?.has(one));
+
+  function endStopped(group: SubagentGroup): boolean {
+    const live = group.tasks.filter((task) => !ended(task) && isStopped(group.id, task.plan.id));
+    for (const task of live) endTask(task, now(), "cancelled", { outcome: "stopped" });
+    return live.length > 0;
+  }
+
+  function endFinished(group: SubagentGroup): boolean {
+    let changed = false;
+    for (const [taskId, { at, result }] of results.get(group.id) ?? []) {
+      const task = taskOf(group, taskId);
+      if (task?.status !== "running") continue;
+      if (isDue(group, task, at)) endTask(task, at, "failed", { outcome: "expired" });
+      else if (result.ok) endTask(task, at, "completed", { outcome: "done", text: result.text });
+      else endTask(task, at, "failed", { outcome: result.outcome, text: result.text });
+      changed = true;
+    }
+    return changed;
+  }
+
+  /** Every change to a running group: written first, then the runs it ended are aborted. What runs ended with and what the
+   * person stopped go first, so that no write of the group can pass over them. */
   function change(id: string, edit: (group: SubagentGroup) => boolean): SubagentGroup | undefined {
     const group = store.change(id, (current) => {
-      if (current.phase !== "running" || !edit(current)) return false;
+      if (current.phase !== "running" || ![endFinished(current), endStopped(current), edit(current)].includes(true)) return false;
       settleGroup(current, now());
       return true;
     });
+    stops.delete(id);
+    results.delete(id);
     if (group) abortRuns(id, (taskId) => taskOf(group, taskId)?.status !== "running");
     return group;
   }
@@ -136,7 +192,40 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
       if (!unreadable.has(id)) log(`group ${id} is damaged or from another version, so it does not run`);
       unreadable.add(id);
       abortRuns(id);
+      tell(id);
       return [];
+    });
+  }
+
+  const running = () => store.openIds().flatMap((id) => {
+    const group = store.get(id);
+    return group && group !== "unreadable" && group.phase === "running" ? [group] : [];
+  });
+
+  function tell(id: string): void {
+    if (closing || held()) return;
+    const threadId = store.threadOf(id);
+    if (told.has(id) || threadId === undefined) return;
+    told.add(id);
+    void (async () => runner.unreadable(id, threadId))().then((answer) => {
+      if (answer !== "gone") return;
+      store.close(id);
+      untidy = true;
+    }).catch((error: unknown) => {
+      told.delete(id);
+      log(`the person was not told that group ${id} cannot be read: ${String(error)}`);
+    });
+  }
+
+  /** The files of a group stay while it is open, and while a run of it may still use them. */
+  function tidy(): void {
+    if (!untidy || closing || held()) return;
+    untidy = false;
+    void (async () => runner.clean([...new Set([...store.openIds(), ...[...runs.values()].map((run) => run.groupId)])]))().catch((error: unknown) => {
+      untidy = true;
+      // Tried again on every tick, so said once.
+      if (untidyBecause !== String(error)) log(`stored files were not removed: ${String(error)}`);
+      untidyBecause = String(error);
     });
   }
 
@@ -154,7 +243,7 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
     if (closing || runs.size >= limits.server) return false;
     for (const group of open()) {
       if (stuck.has(group.id)) continue;
-      if ([...runs.values()].filter((run) => run.groupId === group.id).length >= limits.group) continue;
+      if ([...runs.values()].filter((run) => run.groupId === group.id).length >= group.limits.group) continue;
       const next = group.tasks.find((task) => task.status === "queued" && task.plan.after.every((id) => taskOf(group, id)?.status === "completed"));
       if (!next) continue;
       attempt(group.id, stuck, () => start(group.id, next.plan.id));
@@ -166,40 +255,43 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
   function start(groupId: string, taskId: string): void {
     const group = change(groupId, (current) => {
       const task = taskOf(current, taskId)!;
+      if (task.status !== "queued") return false;
       const at = now();
       task.status = "running";
       task.starts += 1;
       task.startedAt ??= at;
-      task.deadlineAt ??= Math.min(at + limits.taskMs, current.deadlineAt!);
+      task.deadlineAt ??= Math.min(at + current.limits.taskMs, current.deadlineAt!);
       return true;
     });
     if (!group) throw new Error(`group ${groupId} could not start ${taskId}`);
-    const { plan, starts } = taskOf(group, taskId)!;
+    const { plan, starts, status } = taskOf(group, taskId)!;
+    // The person stopped it meanwhile.
+    if (status !== "running") return;
     const abort = new AbortController();
     runs.set(runKey(groupId, taskId), { groupId, taskId, abort });
     const waitedFor = group.tasks.filter((task) => plan.after.includes(task.plan.id));
     const writers = waitedFor.filter((task) => task.plan.access === "write").map((task) => task.plan.id);
     void (async () => runner.run({ groupId, chat: group.chat, task: plan, start: starts, prerequisites: waitedFor.map(report), writers, signal: abort.signal }))()
-      .catch((error: unknown): TaskRunResult => ({ ok: false, outcome: "provider_error", text: String(error) }))
+      .catch((error: unknown): TaskRunResult => {
+        // The chat gets no raw error: one of the file system or of git names folders of this server.
+        log(`${taskId} in group ${groupId} failed: ${String(error)}`);
+        return { ok: false, outcome: "provider_error", text: "Something went wrong on this server." };
+      })
       .then((result) => finish(groupId, taskId, result));
   }
 
   function finish(groupId: string, taskId: string, result: TaskRunResult): void {
+    const cut = closing || held() || runs.get(runKey(groupId, taskId))?.cut;
     runs.delete(runKey(groupId, taskId));
+    untidy = true;
     // A shutdown stops engines, which reads as a failure: the next start treats the task as cut instead.
-    if (closing && !result.ok) return;
+    if (cut && !result.ok) { tick(); return; }
+    // An answer that comes after the person's stop does not count.
+    if (!isStopped(groupId, taskId)) results.set(groupId, (results.get(groupId) ?? new Map()).set(taskId, { at: now(), result: { ...result, text: clip(result.text, TEXT_MAX) } }));
     try {
-      change(groupId, (group) => {
-        const late = expire(group, now());
-        const task = taskOf(group, taskId)!;
-        if (task.status !== "running") return late;
-        const text = clip(result.text, TEXT_MAX);
-        if (result.ok) endTask(task, now(), "completed", { outcome: "done", text });
-        else endTask(task, now(), "failed", { outcome: result.outcome, text });
-        return true;
-      });
+      change(groupId, () => false);
     } catch (error) {
-      log(`the result of ${taskId} in group ${groupId} was not stored: ${String(error)}`);
+      log(`the result of ${taskId} in group ${groupId} is not stored yet: ${String(error)}`);
     }
     tick();
   }
@@ -209,25 +301,37 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
     try {
       await runner.deliver({ deliveryId: `subagent-group:${group.id}`, groupId: group.id, chat: group.chat, tasks: group.tasks.map(report) });
       store.change(group.id, (current) => { current.phase = "delivered"; return true; });
+      untidy = true;
     } catch (error) {
       log(`the result of group ${group.id} was not delivered: ${String(error)}`);
     } finally {
       delivering.delete(group.id);
     }
+    tidy();
   }
 
   function tick(): void {
-    if (closing || ticking) return;
+    if (closing || ticking || held()) return;
     ticking = true;
     try {
       const stuck = new Set<string>();
-      for (const { id } of open()) attempt(id, stuck, () => change(id, (group) => [expire(group, now()), reconcile(group)].includes(true)));
+      for (const seen of open()) attempt(seen.id, stuck, () => {
+        try {
+          change(seen.id, (group) => [expire(group, now()), reconcile(group)].includes(true));
+        } catch (error) {
+          // A deadline holds when it cannot be stored, too: what the run still answers is late.
+          if (seen.phase === "running") abortRuns(seen.id, (taskId) => isDue(seen, taskOf(seen, taskId)!, now()));
+          throw error;
+        }
+      });
       while (startNext(stuck));
       for (const group of open()) if (group.phase === "done" && !delivering.has(group.id)) void deliver(group);
       if (now() - prunedAt >= PRUNE_EVERY_MS) {
         store.prune(now() - PRUNE_AFTER_MS);
         prunedAt = now();
+        untidy = true;
       }
+      tidy();
     } catch (error) {
       log(`tick failed: ${String(error)}`);
     } finally {
@@ -235,18 +339,20 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
     }
   }
 
-  return {
+  const scheduler: GroupScheduler = {
     propose(chat, tasks) {
-      const group: SubagentGroup = { version: 1, id: randomUUID(), chat: { botId: chat.botId, threadId: chat.threadId }, phase: "proposed", digest: planDigest(tasks), createdAt: now(),
+      const { group: atOnce, taskMs, groupMs } = limits, shown: PlanLimits = { group: atOnce, taskMs, groupMs };
+      const group: SubagentGroup = { version: 1, id: randomUUID(), chat: { botId: chat.botId, threadId: chat.threadId }, phase: "proposed", limits: shown, digest: planDigest(tasks, shown), createdAt: now(),
         tasks: tasks.map((plan) => ({ plan, status: "queued", starts: 0 })) };
       store.insert(group);
       return group;
     },
     approve(id, digest) {
+      if (closing || held()) return { ok: false, reason: "held" };
       const admitted = store.change(id, (group) => {
         if (group.phase !== "proposed" || group.digest !== digest) return false;
         const at = now();
-        Object.assign(group, { phase: "running", approvedAt: at, deadlineAt: at + limits.groupMs });
+        Object.assign(group, { phase: "running", approvedAt: at, deadlineAt: at + group.limits.groupMs });
         return true;
       });
       if (admitted) { tick(); return { ok: true, duplicate: false }; }
@@ -257,23 +363,55 @@ export function createGroupScheduler({ store, runner, now = Date.now, log = (lin
       return group.phase === "withdrawn" ? { ok: false, reason: "withdrawn" } : { ok: true, duplicate: true };
     },
     cancel(id, taskId) {
-      const withdrawn = taskId === undefined && store.change(id, (group) => {
-        if (group.phase !== "proposed") return false;
-        group.phase = "withdrawn";
-        return true;
-      });
-      const stopped = !withdrawn && change(id, (group) => {
-        const live = group.tasks.filter((task) => !ended(task) && (taskId === undefined || task.plan.id === taskId));
-        for (const task of live) endTask(task, now(), "cancelled", { outcome: "stopped" });
-        return live.length > 0;
-      });
-      if (stopped) tick();
-      else if (!withdrawn && store.get(id) === "unreadable") abortRuns(id);
-      return Boolean(withdrawn || stopped);
+      const before = store.get(id);
+      if (before === "unreadable") abortRuns(id);
+      if (!before || before === "unreadable") return false;
+      if (before.phase === "proposed") {
+        return taskId === undefined && Boolean(store.change(id, (group) => { group.phase = "withdrawn"; return true; }));
+      }
+      if (before.phase !== "running" || !before.tasks.some((task) => !ended(task) && (taskId === undefined || task.plan.id === taskId))) return false;
+      stops.set(id, (stops.get(id) ?? new Set()).add(taskId ?? null));
+      try {
+        change(id, () => false);
+      } catch (error) {
+        log(`the stop of group ${id} is not stored yet: ${String(error)}`);
+        abortRuns(id, (running) => isStopped(id, running));
+      }
+      tick();
+      return true;
     },
+    cancelChats(of, { gone = false } = {}) {
+      for (const id of store.stoppableIds()) {
+        const group = store.get(id);
+        // One that cannot be read does not say whose it is, and nothing of it may run.
+        if (group === "unreadable") abortRuns(id);
+        if (!group || group === "unreadable" || !of(group.chat) || (group.phase === "proposed" && !gone)) continue;
+        try { scheduler.cancel(id); } catch (error) { log(`group ${id} was not withdrawn: ${String(error)}`); }
+      }
+      if (!gone) return;
+      // Asks again about those that cannot be read: one whose chat is gone is over.
+      told.clear();
+      tick();
+    },
+    cancelTasks(of) {
+      for (const group of running()) for (const { plan } of group.tasks) if (of(plan)) scheduler.cancel(group.id, plan.id);
+    },
+    runsIn: (threadId) => running().some((group) => group.chat.threadId === threadId),
     get: (id) => store.get(id),
     tick,
-    pace: () => (open().length ? "parked" : "idle"),
-    close() { closing = true; },
+    pace: () => (open().length || runs.size ? "parked" : "idle"),
+    working: () => runs.size > 0 || delivering.size > 0,
+    open: () => open().length > 0,
+    cut() {
+      if (!held()) throw new Error("only a held server cuts its runs");
+      for (const run of runs.values()) { run.cut = true; run.abort.abort(); }
+    },
+    close() {
+      closing = true;
+      for (const id of new Set([...stops.keys(), ...results.keys()])) {
+        try { change(id, () => false); } catch (error) { log(`the last change of group ${id} is lost: ${String(error)}`); }
+      }
+    },
   };
+  return scheduler;
 }

@@ -8,7 +8,7 @@ import { openRuntimeStore, type RuntimeStore } from "../runtime/store.ts";
 import { FakeClock } from "../runtime/testing/fake-clock.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
 import type { PlannedTask } from "./plan.ts";
-import { createGroupScheduler, type GroupLimits, type GroupResult, type GroupScheduler, type TaskRun, type TaskRunResult } from "./scheduler.ts";
+import { createGroupScheduler, DEFAULT_GROUP_LIMITS, type GroupLimits, type GroupResult, type GroupScheduler, type TaskRun, type TaskRunResult } from "./scheduler.ts";
 import { planDigest, stopRestoredGroups, type SubagentGroup } from "./store.ts";
 
 const CHAT = { botId: "chief", threadId: "chat" };
@@ -20,7 +20,10 @@ const reader = (id: string, after: string[] = []): PlannedTask => ({
 });
 const writer = (id: string, after: string[] = []): PlannedTask => ({ ...reader(id, after), job: "write", access: "write", writes: [id] });
 
+const quiet = { unreadable: async () => "told" as const, clean: async () => {} };
 const settled = async () => { for (let turn = 0; turn < 20; turn += 1) await Promise.resolve(); };
+
+const FULL = "CREATE TRIGGER full BEFORE UPDATE ON subagent_groups BEGIN SELECT RAISE(ABORT, 'disk full'); END";
 
 type LiveRun = TaskRun & { end(result: TaskRunResult): Promise<void> };
 
@@ -31,13 +34,19 @@ class Process {
   readonly delivered: GroupResult[] = [];
   readonly log: string[] = [];
   deliverError: Error | null = null;
+  readonly told: string[] = [];
+  tellError: Error | null = null;
+  chatGone = false;
+  cleanError: Error | null = null;
+  readonly cleaned: string[][] = [];
+  held = false;
   readonly store: RuntimeStore;
   readonly scheduler: GroupScheduler;
 
   constructor(path: string, clock: FakeClock, limits: Partial<GroupLimits> = {}) {
     this.store = openRuntimeStore(path);
     this.scheduler = createGroupScheduler({
-      store: this.store.groups, limits, now: () => clock.now(), log: (line) => this.log.push(line),
+      store: this.store.groups, limits, held: () => this.held, now: () => clock.now(), log: (line) => this.log.push(line),
       runner: {
         run: (run) => new Promise((resolve) => {
           this.started.push(run.task.id);
@@ -47,6 +56,12 @@ class Process {
           this.delivered.push(result);
           if (this.deliverError) throw this.deliverError;
         },
+        unreadable: async (id, threadId) => {
+          this.told.push(`${id} in ${threadId}`);
+          if (this.tellError) throw this.tellError;
+          return this.chatGone ? "gone" : "told";
+        },
+        clean: async (keep) => { this.cleaned.push([...keep]); if (this.cleanError) throw this.cleanError; },
       },
     });
   }
@@ -191,13 +206,13 @@ describe("order and capacity", () => {
         scheduler.cancel(id, "c");
         return Promise.resolve({ ok: true, text: "fine" });
       },
-      deliver: async (result) => { delivered.push(result); },
+      deliver: async (result) => { delivered.push(result); }, ...quiet,
     } });
     const group = scheduler.propose(CHAT, [reader("a"), reader("b"), reader("c")]);
     id = group.id;
     scheduler.approve(id, group.digest);
     await settled();
-    expect(delivered[0]!.tasks.map(({ status, text }) => [status, text])).toEqual([["failed", "Error: no engine"], ["completed", "fine"], ["cancelled", undefined]]);
+    expect(delivered[0]!.tasks.map(({ status, text }) => [status, text])).toEqual([["failed", "Something went wrong on this server."], ["completed", "fine"], ["cancelled", undefined]]);
     store.close();
   });
 });
@@ -258,6 +273,201 @@ describe("stopping", () => {
     expect(run.signal.aborted).toBe(true);
     expect(server.live.get("c")!.signal.aborted).toBe(false);
     expect(server.statuses(id)).toEqual({ a: "cancelled/stopped", b: "skipped", c: "running" });
+  });
+});
+
+describe("stopping on a full disk", () => {
+  it("stops the run at once, and stores the stop before anything else of the group", async () => {
+    const { boot, edit } = world({ group: 1 });
+    const server = boot();
+    const id = server.approved(writer("a"), reader("b"), reader("c", ["a"]));
+    edit(FULL);
+    expect(server.scheduler.cancel(id)).toBe(true);
+    expect(server.live.get("a")!.signal.aborted).toBe(true);
+    await server.fail("a", "aborted");
+    expect(server.started).toEqual(["a"]);
+    expect(server.statuses(id)).toEqual({ a: "running", b: "queued", c: "queued" });
+    edit("DROP TRIGGER full");
+    server.scheduler.tick();
+    await settled();
+    expect(server.started).toEqual(["a"]);
+    expect(server.statuses(id)).toEqual({ a: "cancelled/stopped", b: "cancelled/stopped", c: "cancelled/stopped" });
+    expect(server.delivered).toHaveLength(1);
+  });
+
+  it("keeps a result that came before the stop", async () => {
+    const { boot, edit } = world();
+    const server = boot();
+    const id = server.approved(reader("a"), reader("b"));
+    edit(FULL);
+    await server.finish("a");
+    server.scheduler.cancel(id);
+    edit("DROP TRIGGER full");
+    server.scheduler.tick();
+    expect(server.statuses(id)).toEqual({ a: "completed/done", b: "cancelled/stopped" });
+  });
+
+  it("ends a run at its deadline too, and no other", async () => {
+    const { boot, edit, clock } = world({ taskMs: MINUTE });
+    const server = boot();
+    const id = server.approved(reader("a")), other = server.approved(reader("c"));
+    edit(`UPDATE subagent_groups SET json = json_set(json, '$.tasks[0].deadlineAt', ${clock.now() + 10 * MINUTE}) WHERE id = '${other}'`);
+    edit(FULL);
+    clock.advance(2 * MINUTE);
+    server.scheduler.tick();
+    expect([server.live.get("a")!.signal.aborted, server.live.get("c")!.signal.aborted]).toEqual([true, false]);
+    await server.finish("a", "too late");
+    edit("DROP TRIGGER full");
+    server.scheduler.tick();
+    expect(server.statuses(id)).toEqual({ a: "failed/expired" });
+  });
+
+  it("stops one task, not the others, and takes a late answer of it for stopped", async () => {
+    const { boot, edit } = world();
+    const server = boot();
+    const id = server.approved(reader("a"), reader("b"));
+    edit(FULL);
+    expect(server.scheduler.cancel(id, "a")).toBe(true);
+    expect([server.live.get("a")!.signal.aborted, server.live.get("b")!.signal.aborted]).toEqual([true, false]);
+    edit("DROP TRIGGER full");
+    await server.finish("a", "too late");
+    expect(server.statuses(id)).toEqual({ a: "cancelled/stopped", b: "running" });
+  });
+});
+
+describe("stopping while another connection writes", () => {
+  it("stops the run at once, and stores the stop once it can", async () => {
+    const { boot, path } = world();
+    const server = boot();
+    const id = server.approved(reader("a"));
+    const other = new DatabaseSync(path);
+    try {
+      other.exec("BEGIN IMMEDIATE");
+      expect(server.scheduler.cancel(id)).toBe(true);
+      expect(server.live.get("a")!.signal.aborted).toBe(true);
+      other.exec("ROLLBACK");
+    } finally { other.close(); }
+    server.scheduler.tick();
+    expect(server.statuses(id)).toEqual({ a: "cancelled/stopped" });
+  }, 20_000);
+});
+
+describe("stopping by chat", () => {
+  it("ends the running groups of that chat alone, and its proposals only when asked", async () => {
+    const server = world().boot();
+    const id = server.approved(reader("a"));
+    const { id: proposal } = server.scheduler.propose(CHAT, [reader("p")]);
+    server.scheduler.cancelChats(({ threadId }) => threadId === "another", { gone: true });
+    expect(server.statuses(id)).toEqual({ a: "running" });
+    server.scheduler.cancelChats(({ threadId }) => threadId === CHAT.threadId);
+    expect(server.statuses(id)).toEqual({ a: "cancelled/stopped" });
+    expect(server.group(proposal).phase).toBe("proposed");
+    server.scheduler.cancelChats(({ botId }) => botId === CHAT.botId, { gone: true });
+    expect(server.group(proposal).phase).toBe("withdrawn");
+  });
+});
+
+describe("stopping by task", () => {
+  it("ends those tasks and what waits for them", () => {
+    const server = world().boot();
+    const id = server.approved(reader("a"), reader("b", ["a"]), reader("c"));
+    server.scheduler.cancelTasks((task) => task.id === "a");
+    expect(server.live.get("a")!.signal.aborted).toBe(true);
+    expect(server.statuses(id)).toEqual({ a: "cancelled/stopped", b: "skipped", c: "running" });
+    expect([server.scheduler.runsIn(CHAT.threadId), server.scheduler.runsIn("another")]).toEqual([true, false]);
+  });
+});
+
+describe("a server that is held", () => {
+  it("starts, delivers, tells and removes nothing on a tick", async () => {
+    const { boot, crash, edit } = world({ group: 1 });
+    const first = boot();
+    first.approved(reader("a"), reader("b"));
+    const broken = first.approved(reader("c"));
+    edit(`UPDATE subagent_groups SET json = '{' WHERE id = '${broken}'`);
+    const cleaned = first.cleaned.length;
+    first.held = true;
+    first.scheduler.cut();
+    await first.fail("a", "Stopped.");
+    first.scheduler.tick();
+    await settled();
+    expect([first.started, first.told, first.delivered]).toEqual([["a", "c"], [], []]);
+    expect(first.cleaned).toHaveLength(cleaned);
+    expect(crash().told).toHaveLength(1);
+  });
+
+  it("approves and starts nothing, and runs a reader that it cut again once it is free", async () => {
+    const server = world().boot();
+    const id = server.approved(reader("a"), writer("w"));
+    const { id: other, digest } = server.scheduler.propose(CHAT, [reader("b")]);
+    expect(() => server.scheduler.cut()).toThrow("held");
+    server.held = true;
+    server.scheduler.cut();
+    expect([...server.live.values()].map(({ signal }) => signal.aborted)).toEqual([true, true]);
+    expect(server.scheduler.approve(other, digest)).toEqual({ ok: false, reason: "held" });
+    await server.fail("a", "Stopped.");
+    expect(server.statuses(id)).toEqual({ a: "running", w: "running" });
+    expect([server.scheduler.working(), server.scheduler.open()]).toEqual([true, true]);
+    server.held = false;
+    // The engine of the writer stops only now: that is still the cut, not a failure of its own.
+    await server.fail("w", "Stopped.");
+    expect(server.statuses(id)).toEqual({ a: "running", w: "failed/interrupted" });
+    expect(server.started).toEqual(["a", "w", "a"]);
+  });
+});
+
+describe("limits", () => {
+  it("are those the person approved, whatever this server's are later", () => {
+    const { boot, path, clock } = world();
+    const first = boot();
+    const { id, digest, limits } = first.scheduler.propose(CHAT, [reader("a"), reader("b")]);
+    expect(limits).toEqual({ group: 3, taskMs: DEFAULT_GROUP_LIMITS.taskMs, groupMs: DEFAULT_GROUP_LIMITS.groupMs });
+    processes.pop()!.store.close();
+    const later = new Process(path, clock, { group: 1, taskMs: 1, groupMs: 1 });
+    processes.push(later);
+    expect(later.scheduler.approve(id, digest)).toEqual({ ok: true, duplicate: false });
+    expect(later.started).toEqual(["a", "b"]);
+    expect(later.group(id).deadlineAt).toBe(clock.now() + DEFAULT_GROUP_LIMITS.groupMs);
+    expect(later.group(id).tasks[0]!.deadlineAt).toBe(clock.now() + DEFAULT_GROUP_LIMITS.taskMs);
+  });
+
+  it("are covered by the digest", () => {
+    const { boot, crash, edit } = world();
+    const id = boot().scheduler.propose(CHAT, [reader("a")]).id;
+    edit("UPDATE subagent_groups SET json = json_set(json, '$.limits.group', 5)");
+    expect(crash().scheduler.get(id)).toBe("unreadable");
+  });
+});
+
+describe("stored files", () => {
+  it("are kept while the group is open or an engine of it still runs", async () => {
+    const server = world().boot();
+    const id = server.approved(reader("a"));
+    server.scheduler.cancel(id);
+    await settled();
+    expect(server.group(id).phase).toBe("delivered");
+    expect(server.cleaned.at(-1)).toEqual([id]);
+    await server.fail("a", "Stopped.");
+    expect(server.cleaned.at(-1)).toEqual([]);
+  });
+
+  it("are tried again when they could not be removed, and that is logged once", async () => {
+    const server = world().boot();
+    server.cleanError = new Error("in use");
+    for (let turn = 0; turn < 3; turn += 1) { server.scheduler.tick(); await settled(); }
+    expect(server.cleaned).toHaveLength(3);
+    expect(server.log).toEqual([expect.stringContaining("in use")]);
+    server.cleanError = null;
+    for (let turn = 0; turn < 2; turn += 1) { server.scheduler.tick(); await settled(); }
+    expect(server.cleaned).toHaveLength(4);
+  });
+
+  it("of groups that are over are removed at the next start", async () => {
+    const { boot, crash } = world();
+    const first = boot();
+    first.scheduler.cancel(first.scheduler.propose(CHAT, [reader("p")]).id);
+    const id = first.approved(reader("a"));
+    expect(crash().cleaned).toEqual([[id]]);
   });
 });
 
@@ -342,25 +552,43 @@ describe("a restart", () => {
     expect(crash().started).toEqual(["a", "c"]);
   });
 
-  it("does not count a result it could not store as done", async () => {
-    const { boot, edit } = world();
+  it("keeps a result it could not store, and starts nothing on it before it is stored", async () => {
+    const { boot, edit, clock } = world({ taskMs: MINUTE });
     const server = boot();
-    const id = server.approved(writer("a"));
-    edit("CREATE TRIGGER full BEFORE UPDATE ON subagent_groups BEGIN SELECT RAISE(ABORT, 'disk full'); END");
-    await server.finish("a");
+    const id = server.approved(writer("a"), reader("b", ["a"]), reader("c"));
+    edit(FULL);
+    await server.finish("a", "done once");
+    server.scheduler.tick();
     expect(server.log.join()).toContain("disk full");
+    expect([server.started, server.statuses(id)]).toEqual([["a", "c"], { a: "running", b: "queued", c: "running" }]);
+    // It ended in time, whenever that is stored.
+    clock.advance(2 * MINUTE);
     edit("DROP TRIGGER full");
     server.scheduler.tick();
-    expect(server.statuses(id)).toEqual({ a: "failed/interrupted" });
+    expect(server.started).toEqual(["a", "c", "b"]);
+    expect(server.statuses(id)).toEqual({ a: "completed/done", b: "running", c: "failed/expired" });
+    expect(server.group(id).tasks[0]!.text).toBe("done once");
+  });
+
+  it("stores at the shutdown what it could not store before", async () => {
+    const { boot, crash, edit } = world();
+    const first = boot();
+    const stopped = first.approved(reader("a")), ended = first.approved(reader("b"));
+    edit(FULL);
+    first.scheduler.cancel(stopped);
+    await first.finish("b");
+    edit("DROP TRIGGER full");
+    first.scheduler.close();
+    const second = crash();
+    expect(second.started).toEqual([]);
+    expect([second.statuses(stopped), second.statuses(ended)]).toEqual([{ a: "cancelled/stopped" }, { b: "completed/done" }]);
   });
 
   it("starts nothing it could not record first", () => {
     const { boot, edit } = world();
     const server = boot();
-    const id = server.approved(reader("a"), reader("b", ["a"]));
-    edit("CREATE TRIGGER full BEFORE UPDATE ON subagent_groups BEGIN SELECT RAISE(ABORT, 'disk full'); END");
-    expect(() => server.scheduler.cancel(id)).toThrow("disk full");
-    expect(server.live.get("a")!.signal.aborted).toBe(false);
+    server.approved(reader("a"), reader("b", ["a"]));
+    edit(FULL);
     const { id: other, digest } = server.scheduler.propose(CHAT, [reader("c")]);
     expect(() => server.scheduler.approve(other, digest)).toThrow("disk full");
     expect(server.started).toEqual(["a"]);
@@ -410,7 +638,7 @@ describe("the result", () => {
     let sent = 0, stored = () => {};
     const scheduler = createGroupScheduler({ store: store.groups, now: () => clock.now(), runner: {
       run: async () => ({ ok: true, text: "x".repeat(20_000) }),
-      deliver: () => { sent += 1; return new Promise<void>((resolve) => { stored = resolve; }); },
+      deliver: () => { sent += 1; return new Promise<void>((resolve) => { stored = resolve; }); }, ...quiet,
     } });
     const { id, digest } = scheduler.propose(CHAT, [reader("a")]);
     scheduler.approve(id, digest);
@@ -440,6 +668,7 @@ describe("stored groups", () => {
     expect(server.scheduler.cancel(ids[0]!)).toBe(false);
     server.scheduler.tick();
     expect(server.log).toHaveLength(3);
+    expect(server.told).toEqual(ids.slice(0, 3).map((id) => `${id} in ${CHAT.threadId}`));
     await server.finish("d");
     expect(server.delivered.map(({ groupId }) => groupId)).toEqual([ids[3]]);
     const db = new DatabaseSync(path, { readOnly: true });
@@ -457,7 +686,7 @@ describe("stored groups", () => {
     for (const tasks of broken) expect(() => first.scheduler.propose(CHAT, tasks)).toThrow();
     const ids = broken.map((tasks) => {
       const id = first.approved(reader("x"));
-      const group = { ...first.group(id), digest: planDigest(tasks), tasks: tasks.map((task) => ({ plan: task, status: "running", starts: 1 })) };
+      const group = { ...first.group(id), digest: planDigest(tasks, first.group(id).limits), tasks: tasks.map((task) => ({ plan: task, status: "running", starts: 1 })) };
       edit(`UPDATE subagent_groups SET json = '${JSON.stringify(group)}' WHERE id = '${id}'`);
       return id;
     });
@@ -475,6 +704,44 @@ describe("stored groups", () => {
     edit(`UPDATE subagent_groups SET json = json_set(json, '$.tasks[0].status', 'completed') WHERE id = '${open}';
       UPDATE subagent_groups SET phase = 'done', json = json_set(json, '$.phase', 'done') WHERE id = '${done}'`);
     expect([open, done].map((id) => server.scheduler.get(id))).toEqual(["unreadable", "unreadable"]);
+  });
+
+  it("tell the person again when that failed", async () => {
+    const { boot, edit } = world();
+    const server = boot();
+    server.approved(reader("a"));
+    edit("UPDATE subagent_groups SET json = '{'");
+    server.tellError = new Error("chat is locked");
+    server.scheduler.tick();
+    await settled();
+    server.tellError = null;
+    server.scheduler.tick();
+    await settled();
+    server.scheduler.tick();
+    expect(server.told).toHaveLength(2);
+  });
+
+  it("are over once their chat is gone, and stopped with any other chat", async () => {
+    const { boot, edit } = world();
+    const server = boot();
+    const id = server.approved(reader("a"));
+    edit("UPDATE subagent_groups SET json = '{'");
+    server.scheduler.cancelChats(() => false);
+    expect(server.live.get("a")!.signal.aborted).toBe(true);
+    server.scheduler.tick();
+    await settled();
+    expect(server.store.groups.openIds()).toEqual([id]);
+    server.chatGone = true;
+    server.scheduler.cancelChats(() => false, { gone: true });
+    await settled();
+    expect(server.store.groups.openIds()).toEqual([]);
+    await server.fail("a", "Stopped.");
+    expect(server.cleaned.at(-1)).toEqual([]);
+  });
+
+  it("have one scheduler", () => {
+    const server = world().boot();
+    expect(() => createGroupScheduler({ store: server.store.groups, runner: { run: async () => ({ ok: true, text: "" }), deliver: async () => {}, ...quiet } })).toThrow("scheduler already");
   });
 
   it("stop a run whose row can no longer be read", () => {

@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { open as openFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 
 import { writeFileAtomic } from "../atomic.ts";
@@ -82,6 +82,8 @@ export interface GroupWorkspaces {
   discard(groupId: string, taskId: string): Promise<void>;
   /** Removes everything kept for a group. */
   remove(groupId: string): Promise<void>;
+  /** Removes everything kept for the groups that are there now, but for `keep`. */
+  removeOthers(keep: readonly string[]): Promise<void>;
 }
 
 export interface GroupWorkspacesOptions {
@@ -95,10 +97,15 @@ export interface GroupWorkspacesOptions {
   limits?: Partial<WorkspaceLimits>;
 }
 
+/** The workspaces of the server on this data folder: outside it, and apart from those of another server of this user. */
+export const groupWorkspacesDir = (dataDir: string, cache = process.env.XDG_CACHE_HOME ?? ""): string =>
+  join(isAbsolute(cache) ? cache : join(homedir(), ".cache"), "seira", "group-workspaces", createHash("sha256").update(resolve(dataDir)).digest("hex").slice(0, 16));
+
 const trimSlash = (path: string) => path.replace(/\/$/, "");
 const covers = (outer: string, inner: string) => outer === "." || inner === outer || inner.startsWith(`${outer}/`);
 const inScope = (task: WriterTask, path: string) => task.writes.some((write) => covers(trimSlash(write), path));
 const nul = (text: string) => text.split("\0").filter(Boolean);
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
 
 /** Security invariant: a link may lead only to a place in its own tree, whatever the other links there are. So ".." is
@@ -249,8 +256,9 @@ export function createGroupWorkspaces({ storeDir, workspacesDir, dataDir, box, .
     return next;
   }
 
+  const isId = (id: string) => /^[A-Za-z0-9_-]{1,128}$/.test(id);
   const part = (id: string) => {
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error(`not an id: ${JSON.stringify(id)}`);
+    if (!isId(id)) throw new Error(`not an id: ${JSON.stringify(id)}`);
     return id;
   };
   const storeOf = (groupId: string) => join(storeDir, part(groupId));
@@ -446,6 +454,20 @@ export function createGroupWorkspaces({ storeDir, workspacesDir, dataDir, box, .
     if (task.access !== "write" || !task.writes.length) throw new Error(`task ${task.id} does not write`);
   }
 
+  const remove = (groupId: string) => inTurn(groupId, async () => {
+    try { removeTree(join(workspacesDir, part(groupId))); } finally { removeTree(storeOf(groupId)); }
+  });
+
+  /** The groups that have files here. Security invariant: a folder that is a link, or another user's, is never emptied, and
+   * a name that no group can have is not ours to remove. */
+  function groupsIn(dir: string): string[] {
+    try {
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid())) throw new Error(`${dir} is not a folder of this user`);
+      return readdirSync(dir).filter((name) => UUID.test(name));
+    } catch (error) { if (missing(error)) return []; throw error; }
+  }
+
   return {
     freeze: (groupId, folder) => inTurn(groupId, async () => {
       const refused = refusalReason(folder);
@@ -563,8 +585,13 @@ export function createGroupWorkspaces({ storeDir, workspacesDir, dataDir, box, .
     }),
 
     discard: (groupId, taskId) => inTurn(groupId, async () => removeTree(workspaceOf(groupId, taskId))),
-    remove: (groupId) => inTurn(groupId, async () => {
-      try { removeTree(join(workspacesDir, part(groupId))); } finally { removeTree(storeOf(groupId)); }
-    }),
+    remove,
+    async removeOthers(keep) {
+      const kept = new Set(keep);
+      const gone = new Set([workspacesDir, storeDir].flatMap(groupsIn).filter((id) => !kept.has(id)));
+      const ends = await Promise.allSettled([...gone].map(remove));
+      const failed = ends.find((end) => end.status === "rejected");
+      if (failed) throw failed.reason;
+    },
   };
 }
