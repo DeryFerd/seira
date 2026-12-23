@@ -59,7 +59,7 @@ import { supportsApprovalMode } from "../../../shared/approval-mode.ts";
 import { MAX_QUESTION_TEXT, parseAskQuestions, parseChoices, questionAnswersByQuestion } from "../../../shared/ask-question.ts";
 
 import { appendNative } from "../native.ts";
-import { acpSessionOperationKey, acpShellRequest, answersAlone, permissionLaunchCwd } from "../permission-command.ts"; import { acpReadPaths } from "../../own-file-reads.ts";
+import { acpSessionOperationKey, acpShellRequest, answersAlone, permissionLaunchCwd } from "../permission-command.ts"; import { acpReadPaths } from "../../own-file-reads.ts"; import { FOLDERS_HELD_BY_BOX } from "../../folder-access.ts";
 import { openQuestionRequest, questionRequestFor, type AcpQuestionRequest } from "./question-requests.ts";
 import { commandSummary, toolDetailPreview } from "../../tool-summary.ts";
 import { acpToolEndEvents } from "./tool-items.ts";
@@ -379,7 +379,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
       const retiring = new Map<string, Set<ReturnType<typeof spawnCli>>>();
       // Other agents get 5 s to leave on their own after EOF, as before, then their tree is stopped; no turn waits for them,
       // dispose does.
-      const leaving = new Set<ReturnType<typeof spawnCli>>();
+      const leaving = new Map<ReturnType<typeof spawnCli>, string>();
       const retireChild = async (threadId: string, child: ReturnType<typeof spawnCli>): Promise<boolean> => {
         let children = retiring.get(threadId);
         if (!children) retiring.set(threadId, children = new Set());
@@ -415,7 +415,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         host.draining = true;
         // EOF is no guaranteed exit: Qwen is tracked before another turn can resume its history.
         if (support.restartOnMcpChange) void retireChild(threadId, session.child);
-        else void (leaving.add(session.child), stopEngineTree(session.child, 5_000, 5_000).then((stopped) => stopped && leaving.delete(session.child)));
+        else void (leaving.set(session.child, threadId), stopEngineTree(session.child, 5_000, 5_000).then((stopped) => stopped && leaving.delete(session.child)));
       };
       // A session that ignores session/cancel goes on working, and EOF on stdin does not stop it either. Only a confirmed
       // session/close or the end of its process stops it, and ending a shared process ends the other sessions' turns too.
@@ -623,7 +623,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             error: { code: -32602, message: error instanceof Error ? error.message : String(error) },
           });
           try {
-            if (!support.clientFileSystem) throw new Error("Client file access is disabled.");
+            if (!support.clientFileSystem || current.turn.heldBox) throw new Error("Client file access is disabled.");
             const params = msg.params ?? {};
             const path = await resolveAcpClientPath(params.path, cwd, (msg.method === "fs/read_text_file" ? support.clientReadRoots : support.clientWriteRoots)?.(current.turn));
             if (msg.method === "fs/read_text_file") {
@@ -941,7 +941,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         return session;
       };
 
-      const sendTurn = async (turn: SendTurnInput, retryOf?: string) => {
+      const sendTurn = async (turn: SendTurnInput, retryOf?: { turnId: string; goOn(): void; release(): void }) => {
         requireRunning();
         if (startupModelRefresh) await startupModelRefresh;
         requireRunning();
@@ -951,8 +951,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         if (narrowsNativeTools(turn.toolScope) && !support.toolScopeSessionParams) {
           throw new Error(`${support.displayName}: native tool selection is not supported by this engine. Keep native:* in the selection or choose a supported engine.`);
         }
-        const { threadId } = turn;
-        if (active.has(threadId)) throw new Error("a turn is already running on this thread");
+        const { threadId } = turn, taken = () => active.has(threadId) && active.get(threadId)!.turnId !== retryOf?.turnId;
+        if (taken()) throw new Error("a turn is already running on this thread");
         const turnConfig = turn.approvalMode === undefined
           ? config
           : { ...config, fullAuto: turn.approvalMode === "full" && supportsApprovalMode(DRIVER_KIND, "full") };
@@ -960,7 +960,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         if (controlsHost && turnConfig.fullAuto && turn.approvalMode !== "full") {
           throw new Error("local computer control requires interactive provider approvals");
         }
-        const turnId = retryOf ?? newId();
+        const turnId = retryOf?.turnId ?? newId();
         const cwd = turn.cwd ?? turnConfig.workspace ?? homedir();
         const env = childEnv(turnConfig);
         if (
@@ -969,7 +969,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         ) {
           const authenticated = await support.isAuthenticated(env, turnConfig, instanceId, instanceEnvNames(input.environment, env));
           requireRunning();
-          if (!authenticated) {
+          if (!authenticated) { retryOf?.release();
             emit({ ...base(threadId, turnId), type: "turn.started" });
             emit({ ...base(threadId, turnId), type: "runtime.error", message: support.loginNoteOf?.(instanceId) ?? support.loginNote, setup: true });
             emit({ ...base(threadId, turnId), type: "turn.completed", ok: false, stopReason: "auth_required", cost: null });
@@ -981,7 +981,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const { servers: mcpServers, notes: mcpNotes } = turnMcpCommands(acpMcpServers(turn, { http: loopbackUnproxied(env, support.ownMcpOverHttp === true || acpOwnMcpOverHttp(instanceId, support.mcpServersFromLaunch === true)), engine: support.driverKind,
           toolBudget: mcpToolBudget(learnedToolCountLimit(toolLimitKey), support.engineTools ?? 32) }), support.absoluteMcpCommands ? { view: programViewFor(turnConfig.cli, { cwd, env, allowEnv: instanceEnvNames(input.environment, env) }), engine: support.displayName } : undefined);
         support.applyTurnEnv?.(env, {
-          model: resolvedModel, requestedModel: turn.model, fullAuto: turnConfig.fullAuto === true, botId: turn.botId, cwd, folders: turn.folders, toolScope: turn.toolScope,
+          model: resolvedModel, requestedModel: turn.model, fullAuto: turnConfig.fullAuto === true, botId: turn.botId, cwd, folders: turn.heldBox ? FOLDERS_HELD_BY_BOX : turn.folders, toolScope: turn.toolScope,
           threadId, mcpServers,
         });
         let cliTurn =
@@ -994,7 +994,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             ? await support.resolveCommand(env, turnConfig, instanceId, turn)
             : { command: turnConfig.cli };
         } catch (error) {
-          requireRunning(); if (error instanceof AcpLaunchRefused) closeSession(threadId, "account");
+          requireRunning(); if (error instanceof AcpLaunchRefused) closeSession(threadId, "account"); retryOf?.release();
           emit({ ...base(threadId, turnId), type: "turn.started" });
           emit({
             ...base(threadId, turnId),
@@ -1006,7 +1006,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           return { turnId };
         }
 
-        requireRunning();
+        requireRunning(); retryOf?.goOn();
         const spawnArgs = support.spawnArgs(turnConfig, cliTurn);
         const spawnEnv = launch.env ?? env;
       // The child env is part of the spawn contract, hashed so secrets never sit in the key.
@@ -1024,7 +1024,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           : spawnEnv;
         let launchedThisTurn = false;
         // The folder and the tool selection ride session/new, so threads differing only there can share a process (in the bot box, only one bot's); never two audiences of a Team Cloud, whose engine homes differ.
-        const hostKey = support.shareProcess && inheritedScopeFingerprint === null ? JSON.stringify([...processContract, launchModel ?? null, engineHomes.scope(), sharedBoxScope(cwd)]) : null;
+        const hostKey = support.shareProcess && !turn.heldBox && inheritedScopeFingerprint === null ? JSON.stringify([...processContract, launchModel ?? null, engineHomes.scope(), sharedBoxScope(cwd)]) : null;
         const launchSession = () => {
           launch.confirm?.();
           const opened = openSession(threadId, launch, [...(launch.args ?? []), ...spawnArgs], launchEnv, cwd, contractKey, hostKey);
@@ -1035,8 +1035,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const sessionKey = JSON.stringify([mcpServers, turn.toolScope ?? null, inheritedScopeFingerprint]);
 
         if (turn.sessionReset) {
-          closeSession(threadId, "reset");
-          sessionAllows.delete(threadId);
+          closeSession(threadId, "reset"); sessionAllows.delete(threadId);
         }
         const pooled = sessions.get(threadId);
         let session: AcpSession;
@@ -1052,8 +1051,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           }
           const joining = sharedHost(hostKey, threadId, cwd);
           await turn.engineAdmission?.(joining ? "session" : "process", joining?.child.pid);
-          requireRunning();
-          if (active.has(threadId)) throw new Error("a turn is already running on this thread");
+          requireRunning(); retryOf?.goOn();
+          if (taken()) throw new Error("a turn is already running on this thread");
           session = launchSession();
           sessions.set(threadId, session);
         }
@@ -1156,8 +1155,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                     clientInfo: support.clientInfo?.(instanceId) ?? { name: "seira", version: "0.0.0" },
                     clientCapabilities: {
                       fs: {
-                        readTextFile: support.clientFileSystem === true,
-                        writeTextFile: support.clientFileSystem === true,
+                        readTextFile: support.clientFileSystem === true && !turn.heldBox,
+                        writeTextFile: support.clientFileSystem === true && !turn.heldBox, // this server writes those files, outside the box
                       },
                       terminal: false,
                       ...(support.clientCapabilitiesMeta ? { _meta: support.clientCapabilitiesMeta } : {}),
@@ -1459,10 +1458,11 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               }
               const untouched = retryOf === undefined && !state.producedItem && !state.text && !current.runningTools.size && !asks.size && !state.stopped && !session.closing;
               if (untouched && retryUnderToolLimit(e, { key: toolLimitKey, model: resolvedModel, engine: DRIVER_KIND, retry: () => {
-                acknowledge(); state.settled = true; session.current = null; active.delete(threadId); current.stopQuietWatch?.();
-                return sendTurn({ ...turn, startupRecovery: undefined, sessionReset: undefined, resumeCursor: session.sessionId ?? turn.resumeCursor }, turnId);
-              }, failed: (error) => { acknowledge(); emit({ ...base(threadId, turnId), type: "runtime.error", message: error instanceof Error ? error.message : String(error) });
-                emit({ ...base(threadId, turnId), type: "turn.completed", ok: false, stopReason: "rpc_error", cost: null }); } })) return;
+                acknowledge(); state.settled = true; session.current = null; current.stopQuietWatch?.(); const halt = () => { state.stopped = true; }, waiting = { stop: halt, interrupt: halt, turnId, asks }; active.set(threadId, waiting); // a stop meanwhile must reach the launch
+                const goOn = () => { if (state.stopped) throw new Error("Stopped."); }, drop = () => { if (active.get(threadId) === waiting) active.delete(threadId); }; // before the turn's last event: its listener may start the next turn
+                return sendTurn({ ...turn, startupRecovery: undefined, sessionReset: undefined, resumeCursor: session.sessionId ?? turn.resumeCursor }, { turnId, goOn, release: () => { goOn(); drop(); } }).finally(drop);
+              }, failed: (error) => { acknowledge(); if (!state.stopped) emit({ ...base(threadId, turnId), type: "runtime.error", message: error instanceof Error ? error.message : String(error) });
+                emit({ ...base(threadId, turnId), type: "turn.completed", ok: state.stopped, stopReason: state.stopped ? "cancelled" : "rpc_error", cost: null }); } })) return;
               const message = e instanceof Error ? e.message : String(e);
               const code = support.classifyError?.(e) ?? (engineFailureKind(message) === "credits" ? "insufficient_funds" : undefined);
               const needsAuth = code === "invalid_credentials" || code === "inactive_subscription"
@@ -1615,6 +1615,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           capabilities: acpCapabilities(support),
           sendTurn,
           interruptTurn: async (threadId) => active.get(threadId)?.interrupt(),
+          endSession: async (threadId) => { active.get(threadId)?.stop(); closeSession(threadId, "stop");
+            return await stopEngineTrees([...retiring.get(threadId) ?? [], ...[...leaving].flatMap(([child, owner]) => owner === threadId ? [child] : [])]) && !active.has(threadId); },
           ...(support.steer ? { steer: async (threadId: string, text: string, images?: readonly TurnImageInput[]) =>
             images?.length ? "refused" as const : await sessions.get(threadId)?.current?.steering?.steer(text) ?? "refused" } : {}),
           respondToRequest: async (threadId, requestId, decision) => {
@@ -1648,7 +1650,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           }
           listeners.clear();
           // Engines lead sessions of their own, so nothing stops them once this server exits.
-          await stopEngineTrees([...disposingSessions.map(([, session]) => session.child), ...[...retiring.values()].flatMap((children) => [...children]), ...leaving]);
+          await stopEngineTrees([...disposingSessions.map(([, session]) => session.child), ...[...retiring.values()].flatMap((children) => [...children]), ...leaving.keys()]);
         },
       };
     },
